@@ -1,5 +1,7 @@
 # Dynamic HTTP benchmarks
 
+[Message retries under contention](bench/WRITE_MEASUREMENTS.md) covers the 128-client races, worker latency and the allocation cost of ordinary writes.
+
 [Paired room history and rendering results](bench/READS.md) cover both the gains on large rooms and the small-room latency cost.
 
 ## Sustained Ember traffic
