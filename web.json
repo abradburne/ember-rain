@@ -1,0 +1,348 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Ember",
+    "version": "0.2.0"
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "rain_session"
+      }
+    }
+  },
+  "security": [
+    {
+      "session": []
+    }
+  ],
+  "paths": {
+    "/auth/register": {
+      "post": {
+        "operationId": "register",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "operationId": "login",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/live/{topic}": {
+      "get": {
+        "operationId": "subscribe",
+        "responses": {
+          "101": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        },
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "description": "WebSocket upgrade. Receive changed events, then fetch updated data over HTTP. Topic 0 is the directory. Other topics are joined room IDs."
+      }
+    },
+    "/users": {
+      "get": {
+        "operationId": "list_users",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/rooms": {
+      "get": {
+        "operationId": "list_rooms",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_rooms",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/memberships": {
+      "post": {
+        "operationId": "create_memberships",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "room_id": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "room_id"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/messages": {
+      "post": {
+        "operationId": "create_messages",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "room_id": {
+                    "type": "integer"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "room_id",
+                  "body"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/memberships": {
+      "get": {
+        "operationId": "room_memberships",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/rooms/{id}/messages": {
+      "get": {
+        "operationId": "room_messages",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

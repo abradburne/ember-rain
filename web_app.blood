@@ -1,0 +1,93 @@
+namespace app
+
+priv fn web_page(actor: Option<Principal>) -> str {
+    if actor is .Some(user) { return view_chat(user.name) }
+    view_signin()
+}
+
+priv fn web_registered(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO users(id,name) VALUES($id,$name)".exec()?
+}
+
+priv fn member(user_id: i64, room_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM memberships WHERE room_id=$room_id AND user_id=$user_id".scalar<i64>()? > 0
+}
+
+priv fn web_subscribe(user: Principal, topic: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    topic == 0 || (topic > 0 && member(user.id,topic)?)
+}
+
+priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db } fails { sql.Error } {
+    let path = req.route_pattern() ?? return false
+    if req.method() == .Get {
+        if path == "/rooms" || path == "/users" || path == "/rooms/{id}/memberships" { return true }
+        if path == "/rooms/{id}/messages" {
+            let room = std.num.parse_i64(req.param(0) ?? "") ?? return false
+            return member(user.id,room)?
+        }
+    }
+    req.method() == .Post && (path == "/rooms" || path == "/memberships" || path == "/messages")
+}
+
+@derive(std.Json)
+priv struct NewRoom { name: str }
+@derive(std.Json, Copy)
+priv struct JoinRoom { room_id: i64 }
+@derive(std.Json)
+priv struct NewMessage { room_id: i64, body: str }
+
+priv fn create_room(user: Principal, name: str) -> Room needs { sql.Db } fails { sql.Error } {
+    let .Some(room) = save_rooms(.None,DraftRoom { name: name.clone(), creator_id: user.id })? else { fail sql.Error.Internal }
+    let _ = save_memberships(.None,DraftMembership { room_id: room.id, user_id: user.id })?
+    room
+}
+
+priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid_input","Check the request fields") }
+
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { sql.Db, Live, std.sys.Clock } fails { sql.Error } {
+    if req.method() == .Get { return dispatch(req)? }
+    let path = req.route_pattern() ?? return forbidden()
+    if path == "/rooms" {
+        let input = std.json.decode_bytes<NewRoom>(req.body_bytes()) ?? return invalid_input()
+        let name = input.name.trim()
+        if name.is_empty() || name.len() > 96 { return invalid_input() }
+        let room = sql.tx_write(|mut tx: sql.Tx| -> Room {
+            provide { sql.InTx(tx.id()) } { create_room(user,name)? }
+        })?
+        Live.publish(0)
+        return http.Response.json(201,room)
+    }
+    if path == "/memberships" {
+        let input = std.json.decode_bytes<JoinRoom>(req.body_bytes()) ?? return invalid_input()
+        let .Some(joined) = save_memberships(.None,DraftMembership { room_id: input.room_id, user_id: user.id })? else { return invalid_input() }
+        Live.publish(0)
+        return http.Response.json(201,joined)
+    }
+    if path == "/messages" {
+        let input = std.json.decode_bytes<NewMessage>(req.body_bytes()) ?? return invalid_input()
+        if !member(user.id,input.room_id)? { return forbidden() }
+        let body = input.body.trim()
+        if body.is_empty() || body.len() > 16000 { return invalid_input() }
+        let .Some(post) = save_messages(.None,DraftMessage {
+            room_id: input.room_id, creator_id: user.id, body, sent_at: std.sys.Clock.wall().ns / 1000000,
+        })? else { return invalid_input() }
+        Live.publish(input.room_id)
+        return http.Response.json(201,post)
+    }
+    forbidden()
+}
+
+test "only a member can receive room events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        web_schema()?
+        let ada = Principal { id: 1, name: "Ada" }
+        let max = Principal { id: 2, name: "Max" }
+        web_registered(1,"Ada")?
+        web_registered(2,"Max")?
+        let room = create_room(ada,"Studio")?
+        assert web_subscribe(ada,room.id)?
+        assert !web_subscribe(max,room.id)?
+        assert view_chat("<img>").contains("&lt;img&gt;")
+    }
+}

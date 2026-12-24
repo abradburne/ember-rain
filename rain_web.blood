@@ -1,0 +1,327 @@
+namespace app
+
+@derive(std.Json, sql.Row)
+pub struct Principal {
+    pub id: i64,
+    pub name: str,
+}
+
+@derive(std.Json)
+priv struct Credentials {
+    name: str,
+    password: str,
+}
+
+@derive(sql.Row)
+priv struct CredentialRow {
+    id: i64,
+    salt: str,
+    digest: str,
+}
+
+priv fn web_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+}
+
+priv fn web_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+priv fn nonce() -> str needs { std.sys.Random } fails { sql.Error } {
+    let bytes = std.sys.Random.bytes(32) ?? fail sql.Error.Internal
+    std.enc.hex_str(bytes)
+}
+
+priv fn password_hash(password: str, salt: str) -> str fails { sql.Error } {
+    let digest = std.crypto.argon2id(password, salt, 19456, 2, 1, 32) ?? fail sql.Error.Internal
+    std.enc.hex_str(digest)
+}
+
+priv fn session_key(req: http.Request) -> str {
+    let cookie = req.header("cookie") ?? ""
+    for part in cookie.split(";") {
+        let item = part.trim()
+        if item.starts_with("rain_session=") && item.len() == 77 {
+            return std.enc.hex_32(std.crypto.sha256(item[13..]))
+        }
+    }
+    ""
+}
+
+priv fn principal(token: str) -> Option<Principal> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if token.is_empty() { return .None }
+    let now = web_now()
+    sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id WHERE s.token=$token AND s.expires>$now".query_opt<Principal>()?
+}
+
+priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO rain_accounts(name,salt,digest) VALUES($name,$salt,$digest)".exec()?
+    let id = sql"SELECT id FROM rain_accounts WHERE name=$name".scalar<i64>()?
+    web_registered(id, name)?
+    id
+}
+
+priv fn authenticate(req: http.Request, register: bool) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    let c = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return http.Response.error_json(400,"credentials","Expected name and password")
+    let name = c.name.trim()
+    if name.is_empty() || name.len() > 48 || c.password.len() < 12 || c.password.len() > 256 {
+        return http.Response.error_json(422,"credentials","Use a name up to 48 bytes and a password of 12–256 bytes")
+    }
+    let id: i64 = 0
+    if register {
+        let salt = nonce()?
+        let digest = password_hash(c.password, salt)?
+        id = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            provide { sql.InTx(tx.id()) } { signup(name, salt, digest)? }
+        })?
+    } else {
+        let row = sql"SELECT id,salt,digest FROM rain_accounts WHERE name=$name".query_opt<CredentialRow>()?
+        let candidate = row ?? CredentialRow { id: 0, salt: "unregistered", digest: "" }
+        let digest = password_hash(c.password, candidate.salt)?
+        if !std.crypto.ct_eq(digest, candidate.digest) || candidate.id <= 0 {
+            return http.Response.error_json(401,"credentials","Incorrect name or password")
+        }
+        id = candidate.id
+    }
+    let raw = nonce()?
+    let token = std.enc.hex_32(std.crypto.sha256(raw))
+    let now = web_now()
+    let expires = now + 28800
+    let previous = session_key(req)
+    let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now OR token=$previous".exec()?
+    let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+    http.Response.json(200, Principal { id, name }).with_header("Set-Cookie","rain_session=$raw; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800")
+}
+
+pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","Access denied") }
+priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthenticated","Please sign in") }
+
+priv fn web_reply(req: http.Request, token: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Live } fails { sql.Error }
+{
+    let route = req.route_id()
+    if route == 900001 || route == 900002 {
+        if !Live.admit() { return http.Response.error_json(429,"rate_limit","Try again next minute") }
+        return authenticate(req, route == 900001)?
+    }
+    if route == 900003 {
+        let _ = sql"DELETE FROM rain_sessions WHERE token=$token".exec()?
+        Live.revoke(token)
+        return http.Response.empty(204).with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+    }
+    let actor = principal(token)?
+    if route == 0 { return http.Response.html(200, http.SafeHtml.raw_trusted(web_page(actor))) }
+    let .Some(user) = actor else { return unauthorized() }
+    if route == 900004 { return http.Response.json(200,user) }
+    if route == 1 { return http.Response.text(200, web_contract()).with_content_type("application/json") }
+    if !web_allowed(user,req)? { return forbidden() }
+    web_action(user,req)?
+}
+
+priv fn guarded(req: http.Request, token: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Live } {
+    web_reply(req, token) catch {
+        sql.Error.UniqueViolation => http.Response.error_json(409,"unique","Already exists"),
+        sql.Error.ForeignKeyViolation => http.Response.error_json(409,"reference","Missing parent or dependent records"),
+        sql.Error.Constraint => http.Response.error_json(409,"constraint","Conflicting record"),
+        err => database_error(err),
+    }
+}
+
+priv struct Watch {
+    token: str,
+    topic: i64,
+}
+
+priv struct Peer {
+    fd: i32,
+    watch: Watch,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    checked: u64 = 0,
+    dirty: bool = false,
+}
+
+pub service Live {
+    fn publish(topic: i64)
+    fn revoke(token: str)
+    fn admit() -> bool
+    fn reserve(id: http.ConnId, move watch: Watch) -> bool
+    fn attach(move conn: http.DetachedConn)
+    fn pump()
+}
+
+priv fn subscribed(w: Watch) -> bool needs { sql.Db, std.sys.Clock } {
+    let .Some(user) = principal(w.token) ?? return false else { return false }
+    web_subscribe(user, w.topic) ?? false
+}
+
+priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { std.sys.Net, std.sys.Clock, sql.Db } {
+    if p.dirty || now - p.checked >= 5000 {
+        if !subscribed(p.watch) { return false }
+        p.checked = now
+    }
+    if p.dirty {
+        http.ws_encode_frame_into(mut p.tx,true,1,r#"{"event":"changed"}"#,.None)
+        p.dirty = false
+    }
+    match t.read(p.fd, mut p.rx) {
+        .Ended | .Failed => return false,
+        _ => (),
+    }
+    if p.rx.len() > 8192 { return false }
+    while p.rx.len() > 0 {
+        match http.ws_decode_frame(p.rx.view_of(),4096) {
+            .Incomplete => break,
+            .Frame { frame, consumed } => {
+                if !frame.masked || !frame.fin { return false }
+                if frame.opcode == 9 { http.ws_encode_frame_into(mut p.tx,true,10,frame.payload,.None) }
+                else if frame.opcode != 10 { return false }
+                p.rx.consume(consumed)
+            },
+            _ => return false,
+        }
+    }
+    if p.tx.len() > 16384 { return false }
+    if p.sent < p.tx.len() {
+        match t.write(p.fd,p.tx,p.sent) {
+            .Moved { n } => { p.sent += n },
+            .Blocked => (),
+            _ => return false,
+        }
+        if p.sent == p.tx.len() { p.tx.clear(); p.sent = 0 }
+    }
+    true
+}
+
+priv struct HubState {
+    peers: Vec<Peer> = [],
+    pending: Map<u32,Watch> = Map.new(),
+}
+
+priv fn close_all(move hub: std.sync.Mutex<HubState>) needs { std.sys.Net } {
+    let state = std.sync.Mutex.into_inner(move hub)
+    let transport = http.SocketTransport { listener: -1 }
+    for p in state.peers { transport.close(p.fd) }
+}
+
+priv layer LiveHub: Live needs { std.sys.Net, std.sys.Clock, sql.Db } {
+    let attempts: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let window: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let state: std.sync.Mutex<HubState> = std.sync.Mutex.new(HubState {})
+    defer close_all(move state)
+    fn admit() -> bool {
+        let minute = std.sys.Clock.now() / 60000000000
+        if window.get() != minute { window.set(minute); attempts.set(0) }
+        if attempts.get() >= 30 { return false }
+        attempts.set(attempts.get()+1)
+        true
+    }
+    fn publish(topic: i64) {
+        state.with { s =>
+            for p in mut s.peers { if p.watch.topic == topic { p.dirty = true } }
+        }
+    }
+    fn revoke(token: str) {
+        state.with { s =>
+            for p in mut s.peers { if p.watch.token == token { p.watch.token = ""; p.dirty = true } }
+        }
+    }
+    fn reserve(id: http.ConnId, move watch: Watch) -> bool {
+        state.with { s =>
+            if s.peers.len() >= 256 { return false }
+            s.pending.insert(id.slot,watch.clone())
+            true
+        }
+    }
+    fn attach(move conn: http.DetachedConn) {
+        let (id,fd,rx) = http.DetachedConn.into_raw(move conn)
+        state.with { s =>
+            let .Some(watch) = s.pending.remove(id.slot) else { http.SocketTransport { listener: -1 }.close(fd); return }
+            s.peers.push(Peer { fd, watch, rx: rx.clone(), tx: std.bytes.Bytes.new(), dirty: true })
+        }
+    }
+    fn pump() {
+        let now = std.sys.Clock.now() / 1000000
+        let transport = http.SocketTransport { listener: -1 }
+        state.with { s =>
+            let i: u64 = 0
+            while i < s.peers.len() {
+                if pump_peer(mut s.peers[i],now,transport) { i += 1 }
+                else { transport.close(s.peers[i].fd); let _ = s.peers.swap_remove(i) ?? return }
+            }
+        }
+    }
+}
+
+priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Random, Live } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let routes = endpoints()
+        for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
+        b.add_endpoint(http.post_route("/auth/register"),900001)?
+        b.add_endpoint(http.post_route("/auth/login"),900002)?
+        b.add_endpoint(http.post_route("/auth/logout"),900003)?
+        b.add_endpoint(http.get_route("/auth/me"),900004)?
+        b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
+    }
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        http.HeadVerdict.for_head(req.head())
+    }
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let token = session_key(req)
+        let socket = req.route_id() == 900005
+        let origin = req.header("origin") ?? ""
+        let host = req.header("host") ?? ""
+        let response = if host != "127.0.0.1:3000" || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != "http://127.0.0.1:3000") {
+            forbidden()
+        } else if http.unmatched_response(req) is .Some(error) { error }
+        else if socket {
+            let watch = Watch { token: token.clone(), topic: std.num.parse_i64(req.param(0) ?? "") ?? -1 }
+            let key = req.header("sec-websocket-key") ?? ""
+            if req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
+                && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
+                && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
+                return .UpgradeDetach
+            }
+            forbidden()
+        } else { guarded(req,token) }
+        let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
+        http.write_response(mut tx,response.with_header("Cache-Control","no-store"),date,close,mode)
+        .Respond
+    }
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_upgrade_detach(move detached: http.DetachedConn) { Live.attach(move detached) }
+}
+
+priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    provide { LiveHub, RainStream } {
+        let router = http.compile_stream_app()?
+        let listener = http.listen_on(http.LOOPBACK,3000)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener,true)?
+        let raw = listener.borrow().raw_fd()
+        let transport = http.SocketTransport { listener: raw }
+        let reactor = http.Reactor.open(http.Config { max_body: 65536 },raw,256)?
+        defer reactor.close_sockets(transport)
+        let cache = http.DateCache.new()
+        while !reactor.is_drained() {
+            reactor.wait_capped(std.sys.Clock.now()/1000000,50)?
+            reactor.dispatch_stream_service_sockets(transport,router,cache.now())?
+            Live.pump()
+        }
+    }
+}
+
+test "web sessions respect expiry and explicit revocation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        web_schema()?
+        let now = web_now()
+        let later = now + 10
+        sql.exec_script("INSERT INTO rain_accounts(id,name,salt,digest) VALUES(1,'Example','test','test')")?
+        let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES('old',1,$now),('active',1,$later)".exec()?
+        assert principal("old")?.is_none()
+        assert principal("active")?.is_some()
+        let _ = sql"DELETE FROM rain_sessions WHERE token='active'".exec()?
+        assert principal("active")?.is_none()
+    }
+}

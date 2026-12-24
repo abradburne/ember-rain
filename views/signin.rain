@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · Ember</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100dvh;background:#292434;color:#fff;font:16px/1.5 system-ui;display:grid;place-items:center;padding:20px}
+main{width:min(100%,380px)}strong{color:#ffb280;letter-spacing:.1em}h1{font-size:38px;letter-spacing:-.05em;margin:12px 0 24px}label{display:block;margin:1em 0}
+input,button{font:inherit;border:0;border-radius:10px;padding:13px 16px;width:100%;margin-top:6px}input{background:#ffffff12;color:white;border:1px solid #ffffff20}
+button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+button{background:none;color:#fff}p{color:#ffbea5;min-height:24px}
+</style></head><body><main><strong>EMBER</strong><h1>Welcome back</h1>
+<form><label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
+<label>Password<input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
+<button value="login">Sign in</button><button value="register">Create account</button><p role="alert"></p></form></main>
+<script>
+document.querySelector('form').onsubmit=async e=>{
+  e.preventDefault()
+  const form=e.target, error=form.querySelector('p')
+  error.textContent=''
+  try{
+    const r=await fetch('/auth/'+e.submitter.value,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))})
+    if(r.ok)location.replace('/')
+    else error.textContent=(await r.json()).message||'Please try again'
+  }catch{error.textContent='Unable to sign in'}
+}
+</script></body></html>

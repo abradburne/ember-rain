@@ -11,7 +11,7 @@ priv layer RainApp: http.App needs { sql.Db } {
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
         if req.route_id() == 0 {
-            return http.Response.html(200, http.SafeHtml.raw_trusted(chat_page()))
+            return http.Response.html(200, http.SafeHtml.raw_trusted(index_page()))
         }
         if req.route_id() == 1 {
             return http.Response.text(200, contract()).with_content_type("application/json")
@@ -37,7 +37,7 @@ pub fn main() -> u8 {
                 let before = applied_count()?
                 let total = migrations().len()
                 if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
-                    if args[0] == "migrate" { migrate()? }
+                    if args[0] == "migrate" { migrate()?; web_schema()? }
                     let current = applied_count()?
                     std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
                 } else if before != total {
@@ -46,7 +46,7 @@ pub fn main() -> u8 {
                 } else {
                     provide { RainApp } {
                         std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
-                        http.serve(3000) catch {
+                        rain_serve() catch {
                             std.sys.IoError { .. } => {
                                 std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
                                 return 1u8
