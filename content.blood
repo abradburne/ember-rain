@@ -42,18 +42,19 @@ priv fn message_page(q: MessageQuery) -> Vec<Hit> needs { sql.Db } fails { sql.E
 }
 
 priv fn message_list(room: i64, account: i64, window: Window) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
-    // PostgreSQL can stop this ordered join directly on the (room_id, id)
-    // index. SQLite needs the bounded subquery to avoid sorting every hit.
-    if window is .Latest && sql.Db.dialect() is .Postgres {
+    if window is .Latest {
         let allowed = history_access(room,account)
+        // Both lookups are unique. Keep SQLite's ordered scan on messages
+        // so it can stop after 100 hits without sorting a joined result.
+        if sql.Db.dialect() is .Sqlite {
+            return sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,(SELECT u.name FROM users u WHERE u.id=m.creator_id) AS author,coalesce((SELECT f.byte_size FROM rain_files f WHERE f.space='messages' AND f.record_id=m.id),0) AS byte_size FROM messages m WHERE m.room_id=$room AND $allowed ORDER BY m.id DESC LIMIT 100".query_as<Hit>()?
+        }
         return sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room AND $allowed ORDER BY m.id DESC LIMIT 100".query_as<Hit>()?
     }
     let anchor = match window { .Before(n) => n, .After(n) => n, .Around(n) => n, .Latest => 0i64 }
-    if !(window is .Latest) {
-        let target = visible_history(room,account)
-        target.eq_id(anchor)
-        if target.count()? == 0 { return [] }
-    }
+    let target = visible_history(room,account)
+    target.eq_id(anchor)
+    if target.count()? == 0 { return [] }
     let rows = visible_history(room,account)
     let forward = window is .After(_) || window is .Around(_)
     if forward { rows.gt_id(anchor) }

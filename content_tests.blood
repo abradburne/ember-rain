@@ -22,6 +22,11 @@ test "attachments and full text results follow current membership including revo
         assert res.body.len() == 3 && res.body[1] == 255
         assert as_user(sam,.Get,"/attachments/1").status == 403
         assert as_user(max,.Get,"/rooms/1/messages").body_text()?.contains("secret AND report.txt")
+        let _ = save_messages(.None,DraftMessage { room_id:1,creator_id:2,body:"Reply",sent_at:43 })?
+        let latest = message_list(1,2,.Latest)?
+        assert latest.len() == 2
+        assert latest[0].author == "Max" && latest[0].byte_size == 0
+        assert latest[1].author == "Ada" && latest[1].byte_size == 3
         let q = r#"{"query":"secret AND"}"#
         assert as_user(sam,.Post,"/searches",q).body_text()? == "[]"
         assert as_user(max,.Post,"/searches",q).body_text()?.contains("secret AND report.txt")
@@ -31,6 +36,7 @@ test "attachments and full text results follow current membership including revo
         assert as_user(max,.Get,"/searches").body_text()? == "[]"
         assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed","user_ids":[3]}"#).status == 200
         assert as_user(max,.Get,"/attachments/1").status == 403
+        assert message_list(1,2,.Latest)?.is_empty()
         assert as_user(max,.Post,"/searches",q).body_text()? == "[]"
         assert as_user(sam,.Get,"/attachments/1").status == 200
     }

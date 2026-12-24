@@ -1,0 +1,584 @@
+diff --git a/pkg/bsqlite/README.md b/pkg/bsqlite/README.md
+index 88360444..435f6174 100644
+--- a/pkg/bsqlite/README.md
++++ b/pkg/bsqlite/README.md
+@@ -51,6 +51,8 @@ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `us
+
+ ## File access and limits
+
++Shared WAL writers using `synchronous=NORMAL` may restart a fully backfilled log at the automatic checkpoint threshold. The logical log is then empty even if the old bytes remain on disk. The next generation truncates and syncs the old file before writing its header. Use `PRAGMA wal_checkpoint(TRUNCATE)` to request immediate space reclamation. A pinned reader can delay either operation.
++
+ On POSIX a read-only batch runs while SQLite commits and checkpoints in WAL mode: one snapshot per statement or one pinned snapshot for an explicit read transaction. Idle readers hold only shared presence locks, not a read mark; long transactions delay checkpoints and WAL reuse. Unrecognized rollback journals, unknown WAL versions, mismatched page sizes, or WAL headers disagreeing with a live `-shm` fail closed; contention returns `database is locked` — retry the batch. Without a live index, main plus `-wal` can be read without `-shm` (a zeroed/torn header means an empty log, as in SQLite recovery); an index appearing mid-scan discards the batch.
+
+ **Locking:** nonblocking `fcntl` open-file-description locks on Linux/macOS; a read-only `-shm` (cannot be opened writable) fails closed with `database is locked`, and a POSIX reader refuses the no-`-shm` WAL fallback when another main-file lock is visible. Rollback-mode writers hold one exclusive lease excluding all other users. POSIX WAL writers share the database, join the live `-shm`, and take the WAL write lock only per write transaction; `locking_mode=EXCLUSIVE` takes the lease at once (unlike SQLite's lazy acquire), `NORMAL` returns it. On Windows (`LockFileEx`), writers hold an exclusive main lock until close in both modes, even across `locking_mode=NORMAL`, and flush file handles with `FlushFileBuffers` (no directory sync). An idle `-shm` is pinned and invalidated by an exclusive Windows writer, while shared WAL mode, a reader seeing `-shm`, a live foreign `-shm`, a `-shm` not a whole 32 KiB multiple, or a 0-byte `-shm` (on write or checkpoint) are refused.
+diff --git a/pkg/bsqlite/fast_dml_slab_tests.blood b/pkg/bsqlite/fast_dml_slab_tests.blood
+index 5769c6f2..15312b6c 100644
+--- a/pkg/bsqlite/fast_dml_slab_tests.blood
++++ b/pkg/bsqlite/fast_dml_slab_tests.blood
+@@ -841,6 +841,13 @@ priv fn w8_evidence_eq(a: Evidence, b: Evidence) -> bool {
+     if !w8_class_counts_eq(a.committed.view_of(), b.committed.view_of()) { return false }
+     match (a.current, b.current) {
+         (.Same, .Same) | (.Unavailable, .Unavailable) => true,
++        (.Spill(pa), .Spill(pb)) => {
++            let ca = a.committed.clone()
++            let cb = b.committed.clone()
++            commit_patches(mut ca, pa.clone())
++            commit_patches(mut cb, pb.clone())
++            w8_class_counts_eq(ca.view_of(), cb.view_of())
++        }
+         (.Active(ca), .Active(cb)) => w8_class_counts_eq(ca.view_of(), cb.view_of()),
+         _ => false,
+     }
+@@ -978,17 +985,14 @@ test "fast_delete inline class-count decrement matches slow path across widths,
+             w8_exec_args(mut slow, "INSERT INTO t VALUES(?1, ?2, ?3, ?4)", [OwnedVal.Int(id), a, b, note])?
+         }
+         // Delete rows covering NULL and all integer serial types (1..=6, 8, 9), including int24
+-        // (id = 7, 8, 10), while evidence is live and .Active (before any SAVEPOINT rollback).
++        // (id = 7, 8, 10), while evidence is live and .Spill (before any SAVEPOINT rollback).
+         for id in [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 10i64, 16i64, 999i64] {
+             w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
+             w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
+         }
+         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
+-        let saw_ready = match fast.session.facts.current {
+-            .Active(cs) => for c in cs.view_of() { if c.state is .Ready { break true } } else { false },
+-            _ => false,
+-        }
+-        assert saw_ready
++        assert fast.session.facts.current is .Spill(_)
++        assert class_bound(fast.session.facts, TableId { raw: 0 }, ColumnId { raw: 1 }, 1) is .Some(_)
+         // Directly verify fd_delete_class_slots accepts a valid 4-field 1-byte-header record
+         // and falls back (-1) on missing tracked .Ready trailing fields, reserved tags,
+         // >8 fields, and non-integer values in a tracked column.
+diff --git a/pkg/bsqlite/session/control.blood b/pkg/bsqlite/session/control.blood
+index ecf585ab..db2f8bee 100644
+--- a/pkg/bsqlite/session/control.blood
++++ b/pkg/bsqlite/session/control.blood
+@@ -607,6 +607,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
+         .Active(classes) => s.facts.committed = move classes,
+         .Unavailable => s.facts.committed = [],
+         .Same => (),
++        .Spill(patches) => commit_patches(mut s.facts.committed, move patches),
+         .Delta(d) => apply_class_deltas(mut s.facts.committed, d),
+     }
+     // Publication ticks the epoch even when no schema changed. The live
+diff --git a/pkg/bsqlite/storage/admit.blood b/pkg/bsqlite/storage/admit.blood
+index 0e135d43..0705a735 100644
+--- a/pkg/bsqlite/storage/admit.blood
++++ b/pkg/bsqlite/storage/admit.blood
+@@ -40,7 +40,7 @@ priv const CLASS_DELTA_SUB: u32 = 0x4000u32
+ @derive(Copy, Eq)
+ priv enum ClassDeltaDir { Add, Sub }
+ /// Packed inline signed histogram deltas `(class_idx << 16) | sign_bit | slot` recorded
+-/// against `Evidence.committed` before materializing a cloned `Vec<Classes>`.
++/// against `Evidence.committed` before spilling to per-column bucket changes.
+ /// Bit 14 (`CLASS_DELTA_SUB`) encodes `-1` when set and `+1` when clear; bits 0..13 hold
+ /// the 14-bit bucket slot (`CLASS_BUCKETS == 16_384`).
+ /// Invariants:
+@@ -55,7 +55,7 @@ priv struct ClassDelta {
+     priv entries: [u32; 4] = [0u32; 4],
+     priv len: u8 = 0,
+ }
+-priv enum ClassWork { Same, Delta(ClassDelta), Active(Vec<Classes>), Unavailable }
++priv enum ClassWork { Same, Delta(ClassDelta), Spill(Vec<ClassPatch>), Active(Vec<Classes>), Unavailable }
+ priv struct Evidence {
+     priv coverage: Vec<Coverage>, priv committed: Vec<Classes>, priv current: ClassWork,
+     priv trusted: bool = false,
+@@ -1173,6 +1173,24 @@ priv fn class_bound(facts: Evidence, table: TableId, column: ColumnId, x: i64) -
+             }
+             .None
+         }
++        .Spill(patches) => {
++            let slot = x.to_u64() & (CLASS_BUCKETS - 1)
++            for ci in 0..facts.committed.len() {
++                let c = facts.committed[ci]
++                if c.table != table || c.column != column { continue }
++                match patches[ci] {
++                    .Sparse(changes) => {
++                        for change in changes {
++                            if change.slot.to_u64() == slot { return .Some(change.count.to_u64()) }
++                        }
++                        if c.state is .Ready(counts) && counts.len() == CLASS_BUCKETS { return .Some(counts[slot].to_u64()) }
++                    }
++                    .Dense(state) => if state is .Ready(counts) { return .Some(counts[slot].to_u64()) },
++                }
++                return .None
++            }
++            .None
++        }
+         .Active(classes) => ready_bound(classes, table, column, x)
+         .Unavailable => .None
+     }
+@@ -1186,15 +1204,69 @@ priv fn copy_class_state(state: ClassCounts) -> ClassCounts {
+     }
+ }
+
+-/// hand: clone until a delta overflow or non-integer write materializes
+-/// the working fork; commit adopts it and abort restores the base.
+-priv fn materialize_class_deltas(base: [Classes], d: ClassDelta) -> Vec<Classes> {
+-    let out: Vec<Classes> = []
+-    for c in base {
+-        out.push(Classes { table: c.table, column: c.column, state: copy_class_state(c.state) })
++/// Absolute bucket counts for a transaction. Bound the linear search and
++/// promote only a busy column to a private histogram. Retirement is sticky.
++@derive(Copy)
++priv struct BucketChange { priv slot: u16, priv count: u16 }
++priv const CLASS_PATCH_SLOTS: u64 = 32
++priv enum ClassPatch { Sparse(Vec<BucketChange>), Dense(ClassCounts) }
++
++priv fn patch_counts(mut state: ClassCounts, changes: [BucketChange]) {
++    let held = std.mem.replace(mut state, .Unavailable)
++    let .Ready(counts) = move held else { return }
++    if counts.len() != CLASS_BUCKETS { return }
++    for change in changes { counts[change.slot] = change.count }
++    state = .Ready(move counts)
++}
++
++priv fn patch_bucket(mut patch: ClassPatch, base: ClassCounts, slot: u64, adding: bool) {
++    let held = std.mem.replace(mut patch, .Dense(.Unavailable))
++    match move held {
++        .Dense(state) => {
++            if adding { class_counts_bump(mut state, slot) }
++            else { class_counts_dec(mut state, slot) }
++            patch = .Dense(move state)
++        }
++        .Sparse(changes) => {
++            let .Ready(counts) = base else { return }
++            if counts.len() != CLASS_BUCKETS || slot >= CLASS_BUCKETS { return }
++            let at = changes.len()
++            for i in 0..changes.len() {
++                if changes[i].slot.to_u64() == slot { at = i; break }
++            }
++            let prev = if at == changes.len() { counts[slot] } else { changes[at].count }
++            if (adding && prev == 65535u16) || (!adding && prev == 0u16) { return }
++            let count = if adding { prev + 1u16 } else { prev - 1u16 }
++            if at == changes.len() { changes.push(BucketChange { slot: slot.to_u16(), count }) }
++            else { changes[at].count = count }
++            if changes.len() <= CLASS_PATCH_SLOTS { patch = .Sparse(move changes); return }
++            let state = copy_class_state(base)
++            patch_counts(mut state, changes.view_of())
++            patch = .Dense(move state)
++        }
++    }
++}
++
++priv fn spill_classes(base: [Classes], d: ClassDelta) -> Vec<ClassPatch> {
++    let patches: Vec<ClassPatch> = Vec.with_capacity(base.len)
++    for _ in base { patches.push(.Sparse([])) }
++    for i in 0..class_delta_len(d) {
++        let entry = d.entries[i]
++        let ci = (entry >> 16u32).to_u64()
++        patch_bucket(mut patches[ci], base[ci].state, (entry & CLASS_DELTA_SLOT_MASK).to_u64(), (entry & CLASS_DELTA_SUB) == 0u32)
++    }
++    patches
++}
++
++priv fn commit_patches(mut base: Vec<Classes>, move patches: Vec<ClassPatch>) {
++    let ci = 0u64
++    for patch in move patches {
++        match move patch {
++            .Sparse(changes) => if !changes.is_empty() { patch_counts(mut base[ci].state, changes.view_of()) },
++            .Dense(state) => base[ci].state = move state,
++        }
++        ci += 1
+     }
+-    apply_class_deltas(mut out, d)
+-    out
+ }
+
+ priv fn same_dflt(a: Dflt, b: Dflt) -> bool {
+@@ -1302,6 +1374,7 @@ priv fn preserve_classes_with_key(mut p: Pager, before: Catalog, after: Catalog,
+     let base: [Classes] = match facts.current {
+         .Same => facts.committed.view_of(),
+         .Delta(_) => facts.committed.view_of(),
++        .Spill(_) => facts.committed.view_of(),
+         .Active(classes) => classes.view_of(),
+         .Unavailable => return .Unavailable,
+     }
+@@ -1326,7 +1399,12 @@ priv fn preserve_classes_with_key(mut p: Pager, before: Catalog, after: Catalog,
+             }
+             if matched.len() == req.plans.len() {
+                 for ci in matched {
+-                    let state = copy_class_state(base[ci].state)
++                    let state = if facts.current is .Spill(patches) && patches[ci] is .Dense(owned) {
++                        copy_class_state(owned)
++                    } else { copy_class_state(base[ci].state) }
++                    if facts.current is .Spill(patches) && patches[ci] is .Sparse(changes) {
++                        patch_counts(mut state, changes.view_of())
++                    }
+                     apply_class_delta_one(mut state, ci, delta)
+                     out.push(Classes { table, column: base[ci].column, state })
+                 }
+diff --git a/pkg/bsqlite/storage/admit_tests.blood b/pkg/bsqlite/storage/admit_tests.blood
+index fa8b739b..0daac4d8 100644
+--- a/pkg/bsqlite/storage/admit_tests.blood
++++ b/pkg/bsqlite/storage/admit_tests.blood
+@@ -890,7 +890,9 @@ test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and
+     assert class_bound(ev, TableId { raw: 0 }, ColumnId { raw: 2 }, 30i64) == .Some(1u64)
+
+     // Applying signed deltas updates committed in place and matches materialized counts.
+-    let mat = materialize_class_deltas(ev.committed.view_of(), d)
++    let mat = ev.committed.clone()
++    let patches = spill_classes(mat.view_of(), d)
++    commit_patches(mut mat, move patches)
+     apply_class_deltas(mut ev.committed, d)
+     ev.current = .Same
+     assert ready_bound(ev.committed.view_of(), TableId { raw: 0 }, ColumnId { raw: 1 }, 10i64) == .Some(1u64)
+@@ -932,3 +934,35 @@ test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and
+     assert !class_delta_record(mut d2, short_state, 0u64, 0u64, .Add)
+     assert !class_delta_record(mut d2, .Unavailable, 0u64, 0u64, .Add)
+ }
++
++test "histogram spill keeps unrelated columns sparse and retires only invalid buckets' columns" {
++    let base: Vec<Classes> = []
++    let t = TableId { raw: 0 }
++    for i in 0..45 {
++        base.push(Classes { table: t, column: ColumnId { raw: i.to_u32() }, state: .Ready(Vec.filled(CLASS_BUCKETS, 0u16)) })
++    }
++    let d = ClassDelta {}
++    for i in 0..4 { assert class_delta_record(mut d, base[0].state, 0, i, .Add) }
++    let start = std.perf.heap_bytes()
++    let patches = spill_classes(base.view_of(), d)
++    patch_bucket(mut patches[0], base[0].state, 4, true)
++    assert std.perf.heap_bytes() - start < CLASS_BUCKETS * 2
++    patch_bucket(mut patches[0], base[0].state, 3, false)
++    patch_bucket(mut patches[0], base[0].state, 4, true)
++    patch_bucket(mut patches[1], base[1].state, 4, false)
++    patch_bucket(mut patches[1], base[1].state, 4, true)
++    for i in 5..40 { patch_bucket(mut patches[0], base[0].state, i, true) }
++    assert patches[0] is .Dense(.Ready(_))
++    assert patches[1] is .Dense(.Unavailable)
++    assert patches[2] is .Sparse(changes) && changes.is_empty()
++    let ev = Evidence { coverage: [], committed: move base, current: .Spill(move patches) }
++    let col = ColumnId { raw: 0 }
++    assert class_bound(ev, t, col, 3) == .Some(0)
++    assert class_bound(ev, t, col, 4) == .Some(2)
++    assert class_bound(ev, t, col, 39) == .Some(1)
++    assert class_bound(ev, t, ColumnId { raw: 1 }, 4) is .None
++    assert class_bound(ev, t, ColumnId { raw: 2 }, 4) == .Some(0)
++    ev.current = .Same
++    assert class_bound(ev, t, col, 4) == .Some(0)
++    assert class_bound(ev, t, ColumnId { raw: 1 }, 4) == .Some(0)
++}
+diff --git a/pkg/bsqlite/storage/wal_write/checkpoint.blood b/pkg/bsqlite/storage/wal_write/checkpoint.blood
+index 612c35a3..0e1a9919 100644
+--- a/pkg/bsqlite/storage/wal_write/checkpoint.blood
++++ b/pkg/bsqlite/storage/wal_write/checkpoint.blood
+@@ -243,7 +243,7 @@ priv fn ww_reset_wal_after_ckpt(mut p: Pager, mut next: WalState, reset: WalRese
+ /// PASSIVE is non-blocking on the checkpoint lock and reclaims read marks one
+ /// try-lock at a time; FULL/RESTART/TRUNCATE hold CKPT+WRITE and the read locks
+ /// across backfill, nBackfill update and truncation/reset.
+-priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -> CheckpointResult needs { std.sys.Fs } fails { Error } {
++priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64, automatic: Option<WalReset>) -> CheckpointResult needs { std.sys.Fs } fails { Error } {
+     let passive = mode is .Passive
+     release_read_lock(mut p)
+     let ckpt_held = false
+@@ -366,6 +366,14 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
+         }
+         stabilize_backfill(mut p)?
+         write_shm_u32(p, GUARD_SHM_BACKFILL, mxSafe)?
++        // Main just drained under CKPT and READ0. Keep both until the
++        // opportunistic reset has either validated the frontier or declined.
++        // Never wait for WRITE here, since a writer may itself need READ0.
++        if passive && mxSafe == frames && automatic is .Some(kind) {
++            let reset = try { try_reset_backfilled(mut p, kind, true)? }
++            if p.phase is .Poisoned { fail Error.Io }
++            if reset is .Ok(true) { return CheckpointResult { log: 0, installed: 0 } }
++        }
+         if passive {
+             return CheckpointResult { log: frames.to_u64().to_i64(), installed: mxSafe.to_u64().to_i64() }
+         }
+@@ -392,7 +400,7 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
+     CheckpointResult { log: frames.to_u64().to_i64(), installed: mxSafe.to_u64().to_i64() }
+ }
+
+-priv fn checkpoint_until(mut p: Pager, mode: Checkpoint, deadline: u64) -> CheckpointResult needs { std.sys.Fs } fails { Error } {
++priv fn checkpoint_until(mut p: Pager, mode: Checkpoint, deadline: u64, automatic: Option<WalReset> = .None) -> CheckpointResult needs { std.sys.Fs } fails { Error } {
+     let outside = match p.snap.base {
+         .Wal(_) => false
+         .Main => true
+@@ -403,7 +411,7 @@ priv fn checkpoint_until(mut p: Pager, mode: Checkpoint, deadline: u64) -> Check
+     if !(p.phase is .Snapshot) || in_transaction(p) { fail Error.Transaction }
+     if !writer_access(p.lease.access) { fail Error.Transaction }
+     check_lease(p)?
+-    if p.lease.access is .SharedWriter { return checkpoint_shared_until(mut p, mode, deadline)? }
++    if p.lease.access is .SharedWriter { return checkpoint_shared_until(mut p, mode, deadline, automatic)? }
+     let result = try { checkpoint_run(mut p, mode)? }
+     match result {
+         .Ok(value) => value,
+@@ -427,20 +435,23 @@ priv fn try_truncate_after_passive(mut p: Pager) -> bool needs { std.sys.Fs } fa
+
+ /// Never wait for a checkpointer while holding WRITE. Even a reader at
+ /// mxFrame can still fetch WAL pages; slot zero only reads main.
+-priv fn try_reset_backfilled(mut p: Pager, reset: WalReset) -> bool needs { std.sys.Fs } fails { Error } {
++/// Only a fresh full backfill still holding CKPT and READ0 can reuse its drain.
++priv fn try_reset_backfilled(mut p: Pager, reset: WalReset, fresh: bool = false) -> bool needs { std.sys.Fs } fails { Error } {
+     if p.phase is .Poisoned || p.read_lock_held { return false }
+     let ckpt_held = false
+     let write_held = false
+     let lock0_held = false
+     let span_held = false
+     defer ww_release_checkpoint_locks(mut p, ckpt_held, write_held, lock0_held, span_held)
+-    if !try_shm_lock(p, GUARD_WAL_CKPT_LOCK, 1)? { return false }
+-    ckpt_held = true
++    if !fresh {
++        if !try_shm_lock(p, GUARD_WAL_CKPT_LOCK, 1)? { return false }
++        ckpt_held = true
++    }
+     if !p.tx_write_lock {
+         if !try_shm_lock(p, GUARD_WAL_WRITE_LOCK, 1)? { return false }
+         write_held = true
+     }
+-    if reset is .Truncate {
++    if !fresh && reset is .Truncate {
+         if !try_shm_lock(p, GUARD_WAL_READ_LOCK, 1)? { return false }
+         lock0_held = true
+     }
+@@ -455,7 +466,7 @@ priv fn try_reset_backfilled(mut p: Pager, reset: WalReset) -> bool needs { std.
+     if cur.salt1 != gen.header.salt1 || cur.salt2 != gen.header.salt2 { return false }
+     let backfill = read_shm_u32(mut p, GUARD_SHM_BACKFILL)?
+     if backfill != cur.end { return false }
+-    stabilize_backfill(mut p)?
++    if !fresh { stabilize_backfill(mut p)? }
+     let next = log
+     ww_reset_wal_after_ckpt(mut p, mut next, reset)?
+     true
+@@ -508,13 +519,15 @@ priv fn wal_close_inner(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+ }
+
+ /// Auto-checkpoint runs a non-blocking PASSIVE (never sleeping or waiting on
+-/// busy_timeout). When the only participant is this connection, the fully
+-/// backfilled WAL is truncated without blocking so callers observe an empty log.
++/// busy_timeout). A successful reset publishes an empty logical log.
+ priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { Error } {
+     if !(p.snap.base is .Wal) || cfg.threshold == 0 || wal_pages(p) < cfg.threshold { return }
+     // An exclusive WAL owner has no reader to wait for: truncate outright.
+     let mode: Checkpoint = if p.lease.access is .Exclusive { .Truncate } else { .Passive }
+-    let tried = try { checkpoint_until(mut p, mode, guard_deadline(p))? }
++    // Shared NORMAL writers can leave the drained generation on disk.
++    // write_generation cuts and drains it before writing the next header.
++    let reset: WalReset = if cfg.sync is .Normal { .Restart } else { .Truncate }
++    let tried = try { checkpoint_until(mut p, mode, guard_deadline(p), .Some(reset))? }
+     match tried {
+         .Ok(done) => {
+             if done.log > 0 && done.log == done.installed {
+diff --git a/pkg/bsqlite/wal_restart_tests.blood b/pkg/bsqlite/wal_restart_tests.blood
+index 626418c7..22a69305 100644
+--- a/pkg/bsqlite/wal_restart_tests.blood
++++ b/pkg/bsqlite/wal_restart_tests.blood
+@@ -476,3 +476,26 @@ test "wal close: keep mode zeroes idle -shm headers and preserves rest of region
+         assert wal_close_run_script(p, "/out", "SELECT x FROM t")? == "2\n"
+     }
+ }
++
++test "shared NORMAL autocheckpoint restarts after draining main and rotates on the next append" {
++    if !shared_wal_supported() { return }
++    provide { std.sys.MemFs } {
++        wc_seed("/db", "/")?
++        let writer = Database.open_writer("/db", "/")?
++        defer Database.close(move writer)
++        let peer = Database.open_writer("/db", "/")?
++        defer Database.close(move peer)
++        let _ = writer.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1")?
++        let update = "UPDATE t SET v=v+1 WHERE k=1"
++        let _ = writer.exec(update)?
++        assert wal_pages(writer.session.pager) == 0
++        let old = parse_wal_header(wc_read("/db-wal")?.view_of())?
++        assert wc_int(mut peer, "SELECT sum(v) FROM t")? == 1
++        let _ = writer.exec("PRAGMA wal_autocheckpoint=0; $update")?
++        let next = parse_wal_header(wc_read("/db-wal")?.view_of())?
++        assert next.salt1 == old.salt1.wrapping_add(1)
++        assert wc_int(mut peer, "SELECT sum(v) FROM t")? == 2
++        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
++        assert wc_read("/db-wal")?.len() == 0
++    }
++}
+diff --git a/pkg/bsqlite/wal_shm_rw_tests.blood b/pkg/bsqlite/wal_shm_rw_tests.blood
+index ccec3c51..60d5976d 100644
+--- a/pkg/bsqlite/wal_shm_rw_tests.blood
++++ b/pkg/bsqlite/wal_shm_rw_tests.blood
+@@ -1001,7 +1001,16 @@ priv fn wr_seed_wal_without_sidecars(path: str) needs { std.sys.Fs } fails { Err
+     let res = try seed.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); PRAGMA wal_checkpoint(TRUNCATE)")
+     Database.close(move seed)
+     if res is .Err(e) { fail e }
+-    if (try std.sys.Fs.stat("$path-wal")) is .Ok(_) { std.sys.Fs.remove("$path-wal")? }
++    wr_clear_empty_sidecars(path)?
++}
++
++// Some stock CLIs leave an empty WAL and its index on close. Establish
++// the same missing-sidecar fixture after the seed process has exited.
++priv fn wr_clear_empty_sidecars(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
++    if std.sys.Fs.exists("$path-wal")? {
++        assert std.sys.Fs.read("$path-wal")?.len() == 0
++        std.sys.Fs.remove("$path-wal")?
++    }
+     if (try std.sys.Fs.stat("$path-shm")) is .Ok(_) { std.sys.Fs.remove("$path-shm")? }
+ }
+
+@@ -1147,6 +1156,7 @@ test "wal shm map: cross-process stock sqlite3 read and write between open_rw an
+         //    bsqlite calls open_rw, child sqlite3 runs SELECT (leaving 0-byte -wal), bsqlite writes 5x.
+         let p_ro = "$dir/stock_ro.db"
+         assert wr_run_stock_sqlite3(p_ro, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
++        wr_clear_empty_sidecars(p_ro)?
+         let db_ro = Database.open_rw(p_ro)?
+         defer Database.close(move db_ro)
+         assert db_ro.session.pager.files.wal is .None
+@@ -1160,6 +1170,7 @@ test "wal shm map: cross-process stock sqlite3 read and write between open_rw an
+         // 2. Cross-process stock sqlite3 write between open_rw and bsqlite's first write.
+         let p_rw = "$dir/stock_rw.db"
+         assert wr_run_stock_sqlite3(p_rw, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
++        wr_clear_empty_sidecars(p_rw)?
+         let db_rw = Database.open_rw(p_rw)?
+         defer Database.close(move db_rw)
+         assert db_rw.session.pager.files.wal is .None
+diff --git a/pkg/bsqlite/write/fast_dml/insert_stage.blood b/pkg/bsqlite/write/fast_dml/insert_stage.blood
+index 041d68d5..f6f718c8 100644
+--- a/pkg/bsqlite/write/fast_dml/insert_stage.blood
++++ b/pkg/bsqlite/write/fast_dml/insert_stage.blood
+@@ -416,7 +416,11 @@ priv fn fd_walk(mut s: Session, fast: FastUpdateScan, q: Query, range: RowRange,
+ priv fn fd_delete_class_slots(facts: Evidence, t: Table, primary: TreeSpec, table: TableId,
+                          id: i64, record: [u8], mut slots: [u32; 8]) -> i32 {
+     if CLASS_BUCKETS < 2u64 || CLASS_BUCKETS > 65536u64 || (CLASS_BUCKETS & (CLASS_BUCKETS - 1u64)) != 0u64 { return -1i32 }
+-    let .Active(active) = facts.current else { return -1i32 }
++    let classes: [Classes] = match facts.current {
++        .Active(active) => active.view_of(),
++        .Spill(_) => facts.committed.view_of(),
++        _ => return -1i32,
++    }
+     if record.len == 0u64 || record.len >= MAX_PAGE_SIZE { return -1i32 }
+     let hdr_len = record[0u64].to_u64()
+     if hdr_len < 1u64 || hdr_len > 9u64 || hdr_len > record.len { return -1i32 }
+@@ -434,13 +438,13 @@ priv fn fd_delete_class_slots(facts: Evidence, t: Table, primary: TreeSpec, tabl
+     }
+     if body != record.len { return -1i32 }
+     let mask = CLASS_BUCKETS - 1u64
+-    let classes = active.view_of()
+     let ncols = t.cols.len()
+     let pslots = primary.slots.view_of()
+     let n = 0u64
+     for ci in 0u64..classes.len() {
+         let cls = classes[ci]
+         if cls.table != table || cls.state is .Unavailable { continue }
++        if facts.current is .Spill(patches) && patches[ci] is .Dense(.Unavailable) { continue }
+         if !(cls.state is .Ready) || ci >= 65536u64 { return -1i32 }
+         let col = cls.column.raw
+         if col.to_u64() >= ncols { return -1i32 }
+diff --git a/pkg/bsqlite/write/mutation/apply.blood b/pkg/bsqlite/write/mutation/apply.blood
+index f4abc84a..b4a79655 100644
+--- a/pkg/bsqlite/write/mutation/apply.blood
++++ b/pkg/bsqlite/write/mutation/apply.blood
+@@ -569,11 +569,25 @@ priv fn mu_account(mut facts: Evidence, table: TableId, row: WriteRow, adding: b
+             facts.current = if next.len > 0u8 { .Delta(next) } else { .Same }
+             return
+         }
+-        facts.current = .Active(materialize_class_deltas(facts.committed.view_of(), pending))
++        facts.current = .Spill(spill_classes(facts.committed.view_of(), pending))
+     }
+     let held = move facts.current
+     facts.current = .Unavailable
+     match move held {
++        .Spill(patches) => {
++            for ci in 0..facts.committed.len() {
++                let c = facts.committed[ci]
++                if c.table != table || c.state is .Unavailable { continue }
++                let col = c.column.raw.to_u64()
++                if col >= row.vals.len() { patches[ci] = .Dense(.Unavailable); continue }
++                match row.vals[col] {
++                    .Null => (),
++                    .Int(n) => patch_bucket(mut patches[ci], c.state, n.to_u64() & (CLASS_BUCKETS - 1), adding),
++                    _ => patches[ci] = .Dense(.Unavailable),
++                }
++            }
++            facts.current = .Spill(move patches)
++        }
+         .Active(classes) => {
+             for class in mut classes {
+                 if class.table != table { continue }
+diff --git a/pkg/bsqlite/write/mutation/exec.blood b/pkg/bsqlite/write/mutation/exec.blood
+index 5d761430..da60b2eb 100644
+--- a/pkg/bsqlite/write/mutation/exec.blood
++++ b/pkg/bsqlite/write/mutation/exec.blood
+@@ -601,11 +601,21 @@ priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], nco
+             facts.current = if next.len > 0u8 { .Delta(next) } else { .Same }
+             return
+         }
+-        facts.current = .Active(materialize_class_deltas(facts.committed.view_of(), pending))
++        facts.current = .Spill(spill_classes(facts.committed.view_of(), pending))
+     }
+     let held = move facts.current
+     facts.current = .Unavailable
+     match move held {
++        .Spill(patches) => {
++            for ci in 0..facts.committed.len() {
++                let c = facts.committed[ci]
++                if c.table != table || c.state is .Unavailable { continue }
++                let col = c.column.raw.to_u64()
++                if col >= ncols { patches[ci] = .Dense(.Unavailable); continue }
++                patch_bucket(mut patches[ci], c.state, vals[col].to_u64() & (CLASS_BUCKETS - 1), true)
++            }
++            facts.current = .Spill(move patches)
++        }
+         .Active(classes) => {
+             let mask = CLASS_BUCKETS - 1u64
+             for class in mut classes {
+@@ -628,10 +638,20 @@ priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], nco
+ /// Retires any underflowing or malformed class to `.Unavailable`.
+ @inline(always) @overflow(wrap)
+ priv fn mu_unaccount_slots(mut facts: Evidence, slots: [u32; 8], n: u64) {
+-    if n == 0u64 || n > 8u64 || !(facts.current is .Active) { return }
++    if n == 0u64 || n > 8u64 || !(facts.current is .Active | .Spill) { return }
+     let held = move facts.current
+     facts.current = .Unavailable
+     match move held {
++        .Spill(patches) => {
++            for k in 0u64..n {
++                let entry = slots[k]
++                let ci = (entry >> 16u32).to_u64()
++                if ci < patches.len() {
++                    patch_bucket(mut patches[ci], facts.committed[ci].state, (entry & 0xFFFFu32).to_u64(), false)
++                }
++            }
++            facts.current = .Spill(move patches)
++        }
+         .Active(classes) => {
+             for k in 0u64..n {
+                 let entry = slots[k]
+diff --git a/pkg/bsqlite/write/mutation_tests.blood b/pkg/bsqlite/write/mutation_tests.blood
+index 1516ed7c..ddfbc337 100644
+--- a/pkg/bsqlite/write/mutation_tests.blood
++++ b/pkg/bsqlite/write/mutation_tests.blood
+@@ -2893,14 +2893,14 @@ test "mu_account avoids histogram cloning across autocommit DML, aborts, transac
+         assert class_bound(db.session.facts, t, ca, 124) == .Some(0)
+         assert class_bound(db.session.facts, t, cb, 456) == .Some(0)
+
+-        // 7. Delta overflow on a 2-col row materializes cleanly with zero double-counting,
++        // 7. Delta overflow on a 2-col row spills cleanly with zero double-counting,
+         //    and non-integer write retires ONLY that column while preserving sibling counts.
+         let _ = db.exec("BEGIN")?
+         let _ = db.exec("INSERT INTO t VALUES (30, 701, 801, 'r1', 3000)")?
+         let _ = db.exec("INSERT INTO t VALUES (31, 702, 802, 'r2', 3100)")?
+         assert db.session.facts.current is .Delta(_)
+         let _ = db.exec("INSERT INTO t VALUES (32, 703, 803, 'r3', 3200)")?
+-        assert db.session.facts.current is .Active(_)
++        assert db.session.facts.current is .Spill(_)
+         assert class_bound(db.session.facts, t, ca, 701) == .Some(1)
+         assert class_bound(db.session.facts, t, ca, 702) == .Some(1)
+         assert class_bound(db.session.facts, t, ca, 703) == .Some(1)
+@@ -2912,6 +2912,17 @@ test "mu_account avoids histogram cloning across autocommit DML, aborts, transac
+         assert class_bound(db.session.facts, t, ca, 703) == .Some(1)
+         assert class_bound(db.session.facts, t, cb, 803) == .Some(1)
+
++        // A schema edit folds in spilled changes, but rollback still
++        // sees the original committed histograms.
++        let _ = db.exec("BEGIN; DELETE FROM t WHERE id >= 30")?
++        assert db.session.facts.current is .Spill(_)
++        assert class_bound(db.session.facts, t, ca, 703) == .Some(0)
++        let _ = db.exec("CREATE TABLE spill_ddl(z INTEGER)")?
++        assert class_bound(db.session.facts, t, cb, 803) == .Some(0)
++        let _ = db.exec("ROLLBACK")?
++        assert class_bound(db.session.facts, t, ca, 703) == .Some(1)
++        assert class_bound(db.session.facts, t, cb, 803) == .Some(1)
++
+         // Retiring column b via TEXT keeps column a exact.
+         let _ = db.exec("INSERT INTO t VALUES (33, 704, 'not-an-int', 'r4', 3300)")?
+         assert db.session.facts.current is .Same

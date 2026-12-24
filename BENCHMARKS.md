@@ -1,5 +1,7 @@
 # Dynamic HTTP benchmarks
 
+[SQLite engine and latest-room benchmarks](bench/SQLITE.md) compare the updated query and local Blood patch with the pinned baseline.
+
 [Message retries under contention](bench/WRITE_MEASUREMENTS.md) covers the 128-client races, worker latency and the allocation cost of ordinary writes.
 
 [Paired room history and rendering results](bench/READS.md) cover both the gains on large rooms and the small-room latency cost.
