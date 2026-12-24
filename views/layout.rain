@@ -294,13 +294,13 @@ async function paintRooms(retry=true){
   watch(room)
   if(windowRoom!==room){windowCursor='';windowRoom=room;focusPost=0;windowChanged=false}
   const pageQuery=windowCursor?'?cursor='+windowCursor:''
-  let members=[]
+  let members=[],replaced=false
   const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
   const position=feed.scrollTop
   if(room){
-    try{[members]=await Promise.all([
+    try{[members,replaced]=await Promise.all([
       api('rooms/'+room+'/memberships'),
-      Rain.fragment('/rooms/'+room+'/messages'+pageQuery,feed,'replace',()=>ticket===version)
+      Rain.fragment('/rooms/'+room+'/messages'+pageQuery,feed,'refresh',()=>ticket===version)
     ])}
     catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';if(retry)return paintRooms(false)}throw e}
   }
@@ -358,10 +358,12 @@ async function paintRooms(retry=true){
   const ids=feed.querySelectorAll('.message-id')
   displayed=Number(ids[ids.length-1]?.textContent||0)
   boundary=Number(ids[0]?.textContent||0)
-  for(const article of feed.querySelectorAll('article')){
-    article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
-    const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
-    if(ms){stamp.textContent=new Date(ms).toLocaleString();stamp.hidden=false}
+  if(replaced){
+    for(const article of feed.querySelectorAll('article')){
+      article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
+      const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
+      if(ms){stamp.textContent=new Date(ms).toLocaleString();stamp.hidden=false}
+    }
   }
   function paginate(label,cursor,top){
     const b=el('button',label)
@@ -373,8 +375,8 @@ async function paintRooms(retry=true){
     }
     if(top)feed.prepend(b);else feed.append(b)
   }
-  if(ids.length===100||windowCursor&&boundary)paginate('Older messages','before:'+boundary,true)
-  if(windowCursor){
+  if(replaced&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
+  if(replaced&&windowCursor){
     if(displayed)paginate('Newer messages','after:'+displayed,false)
     paginate('Back to latest','',false)
     if(!ids.length)feed.querySelector('#empty')?.replaceChildren('No more messages in this direction.')
@@ -399,7 +401,8 @@ $('#compose').onsubmit=async e=>{
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
-watch(room);refresh().catch(warn)
+// Fold the initial socket snapshot into the first directory refresh.
+watch(room);invalidate()
 }
 </script>
 </body></html>

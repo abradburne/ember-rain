@@ -86,6 +86,8 @@ After updating, run `rain migrate` for Rain's one-time flash table and the messa
 
 Rain's layout owns the persistent browser controller. Page visits preserve sockets and history while updating the selected conversation. The same message and byline components render the initial HTML and live feed fragments. GET /rooms/{id}/messages and GET /notifications still return JSON by default. Send HX-Request true to request HTML. The TypeScript client exposes api.chat(id) for page data. Native form posts use a hidden _csrf token and a 303 redirect. Server-side flash messages expire after five minutes and are consumed by the next page load or visit.
 
+The feed requests HTML with `HX-Request: true` and `X-Rain-Fragment: *` on its first refresh. Subsequent requests for the same mounted feed and cursor can send the digest from the previous response. The server rechecks membership and renders the current timeline each time. An identical result returns 204 without a body. New content or a changed unread divider replaces the feed. Losing access clears the feed. Keep these digests out of URLs and logs.
+
 ## Jobs and deployment
 
 `rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat` and `rain jobs run images`. Each message commits unread state and a chat job with the message ID in one transaction. The same transaction advances conversation order. The worker can safely repeat the update. Hourly maintenance removes expired session, access and flash rows and completed or cancelled jobs older than seven days.

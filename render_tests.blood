@@ -15,3 +15,38 @@ test "appending a message escapes untrusted text exactly once and preserves mark
     assert html.contains("<em>attachment</em>")
     assert !html.contains("<script>")
 }
+
+priv fn refresh_timeline(cookie: str, digest: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.new(.Get,"/rooms/1/messages").header("Cookie",cookie).header("HX-Request","true").header("X-Rain-Fragment",digest))
+}
+
+test "timeline refresh checks the whole fragment and rechecks the audience" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        let sam = test_session("Sam")?
+        let room = r#"{"name":"Plans","visibility":"closed","user_ids":[2]}"#
+        assert as_user(ada,.Post,"/rooms",room).status == 201
+        let message = r#"{"room_id":1,"body":"<private>"}"#
+        assert as_user(ada,.Post,"/messages",message).status == 201
+        let first = refresh_timeline(max,"*")
+        assert first.status == 200 && first.body_text()?.contains("&lt;private&gt;")
+        let digest = first.header("X-Rain-Fragment") ?? ""
+        assert digest.len() == 64
+        let unchanged = refresh_timeline(max,digest)
+        assert unchanged.status == 204 && unchanged.body.len() == 0
+        assert (unchanged.header("X-Rain-Fragment") ?? "") == digest
+        assert (unchanged.header("Cache-Control") ?? "").contains("no-store")
+        assert refresh_timeline(sam,digest).status == 403
+        assert as_user(ada,.Post,"/messages",message).status == 201
+        let updated = refresh_timeline(max,digest)
+        assert updated.status == 200
+        let current = updated.header("X-Rain-Fragment") ?? ""
+        assert current.len() == 64 && current != digest
+        assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed","user_ids":[3]}"#).status == 200
+        let denied = refresh_timeline(max,current)
+        assert denied.status == 403 && denied.header("X-Rain-Fragment").is_none()
+    }
+}

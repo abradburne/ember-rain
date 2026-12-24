@@ -25,14 +25,16 @@ test "typed queries bind values, order and paginate without changing count" {
 test "nested selects preserve bindings, grouped filters, ordering and limits" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
-        for name in ["Ana","Bob","Cat","Dee"] {
-            let _ = save_users(.None,DraftUser { name:name.clone() })?
+        let _ = save_users(.None,DraftUser { name:"Ada" })?
+        let _ = save_rooms(.None,DraftRoom { name:"Room",label:"Room",visibility:"open",creator_id:1 })?
+        for i in 1..5 {
+            let _ = save_messages(.None,DraftMessage { room_id:1,creator_id:1,body:"Entry $i",sent_at:42 })?
         }
-        let q = UserQuery {}
+        let q = MessageQuery {}
         q.lt_id(4)
-        let text = "Ana' OR 1=1 --"
+        let text = "Entry 1' OR 1=1 --"
         let first = 2i64
-        q.filter(sql"name=$text OR id>=$first")
+        q.filter(sql"body=$text OR id>=$first")
         q.order_id(true)
         q.page(1)?
         assert q.count()? == 2
@@ -40,7 +42,8 @@ test "nested selects preserve bindings, grouped filters, ordering and limits" {
         let outer = 1i64
         assert sql"SELECT id FROM ($page) AS visible WHERE id>$outer".scalar<i64>()? == 3
         q.page(1,1)?
-        assert q.all()?[0].id == 2
+        let second = q.select()
+        assert sql"SELECT id FROM ($second) AS visible WHERE id>$outer".scalar<i64>()? == 2
     }
 }
 

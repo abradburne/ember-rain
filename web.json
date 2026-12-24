@@ -1020,6 +1020,25 @@
                   "type": "string"
                 }
               }
+            },
+            "headers": {
+              "X-Rain-Fragment": {
+                "description": "Digest of the authorized HTML when refreshing a fragment.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "The authorized fragment is unchanged.",
+            "headers": {
+              "X-Rain-Fragment": {
+                "description": "Digest of the authorized HTML when refreshing a fragment.",
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "401": {
@@ -1048,6 +1067,15 @@
             "schema": {
               "type": "string",
               "pattern": "^(before|after|around):[1-9][0-9]*$"
+            }
+          },
+          {
+            "name": "X-Rain-Fragment",
+            "in": "header",
+            "required": false,
+            "description": "Optional with HX-Request true. Send * for the first HTML snapshot or the previous digest for this target and URL.",
+            "schema": {
+              "type": "string"
             }
           }
         ],

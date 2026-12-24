@@ -92,6 +92,13 @@ BENCH_HISTORY=recent BENCH_CLIENTS=8 BENCH_SECONDS=10 node bench/http.mjs
 
 The first two commands time the newest 100 JSON messages. Omit BENCH_ROUTE in history mode to include full HTML, Inertia visits and HTML fragments. Select those individually with `GET /chat/1`, `GET /chat/1 [visit]` and `GET /rooms/1/messages [fragment]`. To compare short histories, omit BENCH_HISTORY and keep the same route. PostgreSQL runs use `--postgres` and analyze the messages table after seeding. History mode requires sqlite3 or psql on PATH, checks the cursor windows before timing and verifies every timed JSON row against the expected order, room and body.
 
+Compare full and unchanged HTML payloads using the same history. The refresh run fetches a fresh digest, then checks that each response is 204 with an empty body. `mean_bytes` counts response bodies only. Both variants run authorization, SQL and template rendering. The digest costs CPU and can reduce throughput even as it saves transfer and DOM work.
+
+```sh
+BENCH_HISTORY=recent BENCH_ROUTE='GET /rooms/1/messages [fragment]' node bench/http.mjs
+BENCH_HISTORY=recent BENCH_ROUTE='GET /rooms/1/messages [refresh]' node bench/http.mjs
+```
+
 ## Reading during a SQLite write
 
 ```sh

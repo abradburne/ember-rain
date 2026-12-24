@@ -195,7 +195,7 @@ priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = http.HtmlBuf.with_capacity(18926u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    let html = http.HtmlBuf.with_capacity(19063u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
     append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
     Markup { html:html.finish().into_str() }
 }
@@ -505,13 +505,13 @@ async function paintRooms(retry=true){
   watch(room)
   if(windowRoom!==room){windowCursor='';windowRoom=room;focusPost=0;windowChanged=false}
   const pageQuery=windowCursor?'?cursor='+windowCursor:''
-  let members=[]
+  let members=[],replaced=false
   const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
   const position=feed.scrollTop
   if(room){
-    try{[members]=await Promise.all([
+    try{[members,replaced]=await Promise.all([
       api('rooms/'+room+'/memberships'),
-      Rain.fragment('/rooms/'+room+'/messages'+pageQuery,feed,'replace',()=>ticket===version)
+      Rain.fragment('/rooms/'+room+'/messages'+pageQuery,feed,'refresh',()=>ticket===version)
     ])}
     catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';if(retry)return paintRooms(false)}throw e}
   }
@@ -569,10 +569,12 @@ async function paintRooms(retry=true){
   const ids=feed.querySelectorAll('.message-id')
   displayed=Number(ids[ids.length-1]?.textContent||0)
   boundary=Number(ids[0]?.textContent||0)
-  for(const article of feed.querySelectorAll('article')){
-    article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
-    const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
-    if(ms){stamp.textContent=new Date(ms).toLocaleString();stamp.hidden=false}
+  if(replaced){
+    for(const article of feed.querySelectorAll('article')){
+      article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
+      const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
+      if(ms){stamp.textContent=new Date(ms).toLocaleString();stamp.hidden=false}
+    }
   }
   function paginate(label,cursor,top){
     const b=el('button',label)
@@ -584,8 +586,8 @@ async function paintRooms(retry=true){
     }
     if(top)feed.prepend(b);else feed.append(b)
   }
-  if(ids.length===100||windowCursor&&boundary)paginate('Older messages','before:'+boundary,true)
-  if(windowCursor){
+  if(replaced&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
+  if(replaced&&windowCursor){
     if(displayed)paginate('Newer messages','after:'+displayed,false)
     paginate('Back to latest','',false)
     if(!ids.length)feed.querySelector('#empty')?.replaceChildren('No more messages in this direction.')
@@ -610,7 +612,8 @@ $('#compose').onsubmit=async e=>{
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
-watch(room);refresh().catch(warn)
+// Fold the initial socket snapshot into the first directory refresh.
+watch(room);invalidate()
 }
 </script>
 </body></html>
@@ -1873,6 +1876,25 @@ priv fn web_contract() -> str { r#####"{
                   "type": "string"
                 }
               }
+            },
+            "headers": {
+              "X-Rain-Fragment": {
+                "description": "Digest of the authorized HTML when refreshing a fragment.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "The authorized fragment is unchanged.",
+            "headers": {
+              "X-Rain-Fragment": {
+                "description": "Digest of the authorized HTML when refreshing a fragment.",
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "401": {
@@ -1901,6 +1923,15 @@ priv fn web_contract() -> str { r#####"{
             "schema": {
               "type": "string",
               "pattern": "^(before|after|around):[1-9][0-9]*$"
+            }
+          },
+          {
+            "name": "X-Rain-Fragment",
+            "in": "header",
+            "required": false,
+            "description": "Optional with HX-Request true. Send * for the first HTML snapshot or the previous digest for this target and URL.",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -3190,6 +3221,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-4jOvUY3vr4lHHuyVeBnVLOBGR03xTYV3+fQ9iexL5l0=' 'sha256-i8dITR/D/IZ53LxhlWMzKJ0+DtUIfe+3ShLwXBe0RAs='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-/LCOQznj27LSPd2CmpbauusJ9YfNV6aaoI0BYoYijjM=' 'sha256-Hd2i4jaX5feCbQMpTJocJ59hAb9vPrZgZY2zaLMO/WQ='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "7166e1087b61877ae8e5e7876f319bd5e0ce9f7604ed946f43af1d1f70ede74f"
+priv const VIEW_VERSION: str = "0140c9e500ad973e9dac4eb62ac3280ef70e14127ba16693929dbbfdc07ea4ae"

@@ -363,7 +363,7 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let window = page_window(req) ?? return invalid_input()
         if wants_fragment(req) {
             let a = activity(user.id,id,"mentions")?
-            return fragment_response(timeline(id,a.first_id,user.id,window)?)
+            return refresh_fragment(req,timeline(id,a.first_id,user.id,window)?)
         }
         return private_variant(http.Response.json(200,message_list(id,user.id,window)?))
     }

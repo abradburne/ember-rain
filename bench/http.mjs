@@ -22,7 +22,8 @@ const only = process.env.BENCH_ROUTE
 const pages = process.env.BENCH_CHECKPOINT_PAGES
 const history = process.env.BENCH_HISTORY
 const lock = process.env.BENCH_LOCK_MS
-const reads = ['GET /chat/1','GET /rooms/1/messages','GET /chat/1 [visit]','GET /rooms/1/messages [fragment]']
+const refresh = 'GET /rooms/1/messages [refresh]'
+const reads = ['GET /chat/1','GET /rooms/1/messages','GET /chat/1 [visit]','GET /rooms/1/messages [fragment]',refresh]
 if (history) assert(['recent','dormant'].includes(history))
 if (lock) assert(!postgres && !history && !only && !tracing && /^[1-9][0-9]*$/.test(lock) && Number(lock) <= 2000)
 if (only) assert(reads.includes(only) || (!history && ['GET /attachments/1','POST /messages'].includes(only)))
@@ -39,7 +40,7 @@ const env = { PATH: process.env.PATH, HOME: scratch, RAIN_TRACE: tracing ? '1' :
 if (pages) env.RAIN_SQLITE_CHECKPOINT_PAGES = pages
 const run = (...args) => JSON.parse(execFileSync(binary, args, { env, cwd: scratch, encoding: 'utf8' }))
 
-function call(path, body, status = 200, filename = '', extra = {}) {
+function call(path, body, status = 200, filename = '', extra = {}, capture) {
   const headers = { Origin: 'http://' + loopback + ':' + port, Cookie: cookie, ...extra }
   const payload = filename ? body : body ? Buffer.from(JSON.stringify(body)) : null
   if (payload) {
@@ -58,6 +59,7 @@ function call(path, body, status = 200, filename = '', extra = {}) {
         if (res.statusCode !== status) return fail(Error(path + ' returned ' + res.statusCode))
         const next = res.headers['set-cookie']?.[0]
         if (next) cookie = next.split(';')[0]
+        if (capture) capture(res.headers)
         ok(Buffer.concat(chunks))
       })
     })
@@ -218,6 +220,16 @@ try {
       await measure('GET /rooms/1/messages [fragment]',
         () => call('/rooms/1/messages',undefined,200,'',{'HX-Request':'true'}),
         body => assert(body.includes('<article>') && body.includes('Benchmark message') && !body.includes('Hidden canary')))
+      if (only === refresh) {
+        const headers = {'HX-Request':'true','X-Rain-Fragment':'*'}
+        const first = await call('/rooms/1/messages',undefined,200,'',headers, h => {
+          headers['X-Rain-Fragment'] = h['x-rain-fragment']
+        })
+        assert(first.includes('Benchmark message') && !first.includes('Hidden canary'))
+        assert.match(headers['X-Rain-Fragment'], /^[0-9a-f]{64}$/)
+        await measure(refresh, () => call('/rooms/1/messages',undefined,204,'',headers),
+          body => assert.equal(body.length, 0))
+      }
     }
     if (!history) {
       await measure('GET /attachments/1', () => call('/attachments/' + file.id), body => {

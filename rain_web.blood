@@ -437,7 +437,7 @@ priv fn wants_fragment(req: http.Request) -> bool {
 }
 
 priv fn private_variant(move response: http.Response) -> http.Response {
-    response.with_header("Vary","Accept, HX-Request, X-Inertia, X-Inertia-Version, Cookie")
+    response.with_header("Vary","Accept, HX-Request, X-Inertia, X-Inertia-Version, X-Rain-Fragment, Cookie")
 }
 
 test "activity isolates topics, ignores self, retries and late events, and keeps newer alerts" {
@@ -681,20 +681,44 @@ priv const BROWSER: str = r####"<script>
       form.dispatchEvent(new CustomEvent('rain:error',{bubbles:true,detail:e}))
     }finally{form.removeAttribute('aria-busy')}
   })
-  const updates=new WeakMap()
+  const updates=new WeakMap(),fragments=new WeakMap()
   async function fragment(path,target,mode='replace',current=()=>true) {
     const node=typeof target==='string'?document.querySelector(target):target
-    if(!node||!['replace','append','prepend'].includes(mode))throw Error('Invalid fragment target or mode')
-    const ticket={}
+    if(!node||!['replace','append','prepend','refresh'].includes(mode))throw Error('Invalid fragment target or mode')
+    const ticket={},url=local(path).href,refresh=mode==='refresh'
     updates.set(node,ticket)
-    const res=await request(path,{headers:{'HX-Request':'true',Accept:'text/html'}})
+    const active=()=>updates.get(node)===ticket&&node.isConnected&&current()
+    const previous=fragments.get(node)
+    // A WeakSet lets controllers clear private content without retaining detached nodes.
+    const intact=()=>{
+      if(previous?.url!==url)return false
+      let matched=0
+      for(const child of node.childNodes)if(previous.children.has(child))matched++
+      return matched===previous.count
+    }
+    const headers={'HX-Request':'true',Accept:'text/html'}
+    if(refresh)headers['X-Rain-Fragment']=intact()?previous.digest:'*'
+    let res=await request(url,{headers})
+    if(refresh&&res.status===204){
+      if(!active())return false
+      if(res.redirected||!previous||res.headers.get('X-Rain-Fragment')!==previous.digest)throw Error('Expected a fragment')
+      if(intact())return false
+      // A controller cleared the target while this request was in flight.
+      headers['X-Rain-Fragment']='*'
+      res=await request(url,{headers})
+    }
     if(!res.headers.get('Content-Type')?.startsWith('text/html')||res.redirected)throw Error('Expected a fragment')
     const html=await res.text()
-    if(updates.get(node)!==ticket||!node.isConnected||!current())return false
+    if(!active())return false
     const t=document.createElement('template')
     t.innerHTML=html
-    if(mode==='replace')node.replaceChildren(t.content)
+    fragments.delete(node)
+    if(mode==='replace'||refresh)node.replaceChildren(t.content)
     else node[mode](t.content)
+    const digest=res.headers.get('X-Rain-Fragment')
+    if(refresh&&node.hasChildNodes()&&/^[0-9a-f]{64}$/.test(digest)){
+      fragments.set(node,{url,digest,count:node.childNodes.length,children:new WeakSet(node.childNodes)})
+    }
     node.dispatchEvent(new CustomEvent('rain:fragment',{bubbles:true}))
     return true
   }
@@ -893,6 +917,18 @@ priv fn take_flash(req: http.Request) -> str needs { Cookies, sql.Db, std.sys.Cl
 
 priv fn fragment_response(move content: Markup) -> http.Response {
     private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html)))
+}
+
+/// Compare only after the handler authorizes and renders the current result.
+/// Keep the digest in request and response headers, outside URLs and traces.
+priv fn refresh_fragment(req: http.Request, move content: Markup) -> http.Response {
+    let previous = req.header("x-rain-fragment") ?? ""
+    if req.method() != .Get || previous.is_empty() { return fragment_response(move content) }
+    let digest = fingerprint(content.html)
+    if previous == digest {
+        return private_variant(http.Response.empty(204).with_header("X-Rain-Fragment",digest))
+    }
+    fragment_response(move content).with_header("X-Rain-Fragment",digest)
 }
 
 priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, move content: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
