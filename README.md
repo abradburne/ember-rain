@@ -2,6 +2,8 @@
 
 A local group chat app in [Rain](https://github.com/abradburne/rain) and Blood. See [Campfire alignment](CAMPFIRE.md) for the upstream behaviors and remaining differences.
 
+[Run the dynamic HTTP benchmarks](BENCHMARKS.md) for signed-in HTML, JSON, attachment reads and message writes.
+
 ## Start
 
 Install Blood 0.0.22 and build Rain from its current main branch. From this checkout run
@@ -32,7 +34,7 @@ Use `rain routes` for the public API and `rain inspect` for internal models. Use
 - POST /rooms with `{"name":"Design","visibility":"closed","user_ids":[2]}`. PUT /rooms/{id} replaces the name, visibility and selected audience. The signed-in creator stays included.
 - POST /directs with `{"user_ids":[2,3]}`. The server adds the current user and deduplicates ids.
 - GET /rooms lists only the current user's conversations. Only members can use /rooms/{id}/memberships, /rooms/{id}/messages and the corresponding numeric WebSocket. POST /messages takes room_id and body. The server sets the author and timestamp.
-- /live/0 announces open directory changes. /live/me sends private invalidations only to the affected account. /live/{room_id} rechecks access before delivering a change. Refetch on reconnect. The latest 100 messages are shown.
+- Each tab opens one multiplexed socket, for example `/live/me,0,42`. /live/0 announces open directory changes. /live/me sends private invalidations only to the affected account. /live/{room_id} rechecks access before delivering a change. Refetch on reconnect. The latest 100 messages are shown.
 
 See AGENTS.md for verification.
 
@@ -63,7 +65,7 @@ Rain's layout owns the persistent browser controller. Page visits preserve socke
 
 `rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat` and `rain jobs run images`. Each message commits unread state and a chat job with the message ID in one transaction. The same transaction advances conversation order. The worker can safely repeat the update. Hourly maintenance removes expired session, access and flash rows and completed or cancelled jobs older than seven days.
 
-Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat`, `./rain-app jobs health images` and `./rain-app jobs health maintenance`. Keep registration behind an access gate.
+Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat`, `./rain-app jobs health images` and `./rain-app jobs health maintenance`. Keep registration behind an access gate. For slow storage, use the generated deploy/Caddyfile.transfers with rain-transfer@3101 and rain-transfer@3102 as described in Rain operations. Run rain storage verify against an isolated restore.
 
 ## Database and release checks
 

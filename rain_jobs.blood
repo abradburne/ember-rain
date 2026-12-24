@@ -111,6 +111,17 @@ priv fn claim_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { 
     sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id=(SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT 1 $lock) RETURNING *".returning_opt<Job>()?
 }
 
+// Stop before the next effect if the attempt lost ownership.
+pub fn renew_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = job.id
+    let attempt = job.attempt
+    let lease = now + 60
+    sql"UPDATE rain_jobs SET lease_until=$lease,updated_at=$now WHERE id=$id AND state='executing' AND attempt=$attempt AND updated_at<=$now AND lease_until>$now".exec()? == 1
+}
+
+// Scope each key to a deployment at the receiver. Retries use the same key.
+pub fn job_effect_key(job: Job) -> str { "rain-job-${job.id}" }
+
 priv fn finish_job(job: Job, now: i64, problem: str) -> bool needs { sql.Db } fails { sql.Error } {
     let id = job.id
     let attempt = job.attempt
@@ -119,11 +130,23 @@ priv fn finish_job(job: Job, now: i64, problem: str) -> bool needs { sql.Db } fa
     let i = 0i64
     while i < attempt && delay < 1800 { delay *= 2; i += 1 }
     let due = if state == "retryable" { now + delay + id % 5 } else { job.run_at }
-    sql"UPDATE rain_jobs SET state=$state,error=$problem,run_at=$due,updated_at=$now,lease_until=0 WHERE id=$id AND state='executing' AND attempt=$attempt".exec()? == 1
+    sql"UPDATE rain_jobs SET state=$state,error=$problem,run_at=$due,updated_at=$now,lease_until=0 WHERE id=$id AND state='executing' AND attempt=$attempt AND lease_until>$now AND updated_at<=$now".exec()? == 1
 }
 
 // Short database work only. Recheck the lease under the writer lock before invoking the app.
-priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    // Only the short database transaction can be retried after a writer conflict.
+    execute_transaction(job,now,start) catch {
+        sql.Error.Busy => {
+            std.sys.Clock.sleep(std.time.millis(10))
+            execute_transaction(job,now,start)?
+        },
+        err => fail err,
+    }
+}
+
+priv fn execute_transaction(job: Job, now: i64, start: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id = job.id
     let attempt = job.attempt
     sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -131,7 +154,7 @@ priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Err
             let active = sql"UPDATE rain_jobs SET updated_at=$now WHERE id=$id AND attempt=$attempt AND state='executing' AND lease_until>$now".exec()? == 1
             if active {
                 perform_job(job,now)?
-                if !finish_job(job,now,"")? { fail sql.Error.Internal }
+                if !finish_job(job,now+((std.sys.Clock.now()-start)/1000000000).to_i64(),"")? { fail sql.Error.Internal }
             }
             active
         }
@@ -139,7 +162,7 @@ priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Err
 }
 
 @derive(std.Json)
-priv struct RunReport { id: i64, attempt: i64, completed: bool, at: i64, duration_us: u64, event: str = "job.run" }
+priv struct RunReport { id: i64, attempt: i64, completed: bool, at: i64, duration_us: u64, claim_delay_s: i64 = 0, queue: str = "", worker: str = "", event: str = "job.run" }
 
 priv fn run_claimed(job: Job, now: i64) -> bool needs { Storage, sql.Db, std.sys.Clock } fails { sql.Error } {
     if job.worker == "rain.variants" { return process_variants(job)? }
@@ -151,18 +174,18 @@ priv fn run_one(queue: str, now: i64) -> RunReport needs { Storage, sql.Db, std.
     let .Some(job) = claim_job(queue,now)? else { return RunReport { id:0,attempt:0,completed:false,at:now,duration_us:0 } }
     let done = run_claimed(job,now) catch {
         err => {
-            let _ = finish_job(job,now,std.text.show(err))?
+            let _ = finish_job(job,now+((std.sys.Clock.now()-start)/1000000000).to_i64(),std.text.show(err))?
             false
         },
     }
-    RunReport { id:job.id,attempt:job.attempt,completed:done,at:now,duration_us:(std.sys.Clock.now()-start)/1000 }
+    RunReport { id:job.id,attempt:job.attempt,completed:done,at:now,queue:job.queue.clone(),worker:job.worker.clone(),claim_delay_s:now-job.run_at,duration_us:(std.sys.Clock.now()-start)/1000 }
 }
 
 priv fn heartbeat(queue: str, now: i64) needs { sql.Db } fails { sql.Error } {
     for item in schedules() {
         if queue.is_empty() || item.spec.queue == queue { let _ = schedule_tick(item,now)? }
     }
-    let _ = sql"INSERT INTO rain_workers(queue,seen_at) VALUES($queue,$now) ON CONFLICT(queue) DO UPDATE SET seen_at=excluded.seen_at".exec()?
+    let _ = sql"INSERT INTO rain_workers(queue,seen_at) VALUES($queue,$now) ON CONFLICT(queue) DO UPDATE SET seen_at=excluded.seen_at WHERE rain_workers.seen_at<excluded.seen_at".exec()?
 }
 
 @derive(std.Json,sql.Row)
@@ -217,7 +240,7 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { std.sys.Env, Storage, sql.Db,
         result = "{\"ok\":true,\"id\":$id}"
     } else if action == "run" {
         let report = run_one(value,now)?
-        if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+        if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { err => trace_write_failed(err) } }
         result = std.json.encode(report)
     } else if action == "tick" {
         let queued = 0i64
@@ -229,11 +252,24 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { std.sys.Env, Storage, sql.Db,
         let last = 0i64
         loop {
             let at = job_clock()
-            if at != last { heartbeat(value,at)?; last = at }
-            let report = run_one(value,at)?
-            if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+            if at != last {
+                heartbeat(value,at) catch {
+                    sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
+                    err => fail err,
+                }
+                last = at
+            }
+            let report = run_one(value,at) catch {
+                sql.Error.Busy => { std.sys.Clock.sleep(std.time.millis(50)); continue },
+                err => fail err,
+            }
+            if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { err => trace_write_failed(err) } }
             if report.id == 0 { std.sys.Clock.sleep(std.time.millis(500)) }
-            else { std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8 }
+            else {
+                std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8
+                // Let other SQLite writers acquire the lock between consecutive jobs.
+                if !(sql.Db.dialect() is .Postgres) { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
         }
     } else { fail sql.Error.Usage }
     std.sys.Stdio.write_out("$result\n") ?? return 1u8
@@ -288,6 +324,34 @@ test "lease recovery fences stale attempts and failures back off then discard" {
         assert modify_job(id,"retry",201)?
         assert modify_job(id,"cancel",201)?
         assert claim_job("",202)?.is_none()
+    }
+}
+
+test "leases fence cancellation and expiration and retries share one external effect key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        job_schema()?
+        let _ = sql"CREATE TABLE receiver(effect TEXT PRIMARY KEY)".exec()?
+        let id = enqueue(JobSpec { worker:"dispatch" },100)?
+        let .Some(first) = claim_job("",100)? else { fail sql.Error.Internal }
+        assert renew_job(first,145)?
+        assert claim_job("",160)?.is_none()
+        let key = job_effect_key(first)
+        assert sql"INSERT INTO receiver VALUES($key) ON CONFLICT DO NOTHING".exec()? == 1
+        // The receiver committed, then the worker died before acknowledging.
+        assert !renew_job(first,205)?
+        assert !finish_job(first,205,"")?
+        let .Some(second) = claim_job("",206)? else { fail sql.Error.Internal }
+        assert !renew_job(first,207)?
+        let same = job_effect_key(second)
+        assert sql"INSERT INTO receiver VALUES($same) ON CONFLICT DO NOTHING".exec()? == 0
+        assert modify_job(id,"cancel",208)?
+        assert !renew_job(second,209)?
+        assert !finish_job(second,209,"")?
+        assert modify_job(id,"retry",210)?
+        let .Some(third) = claim_job("",211)? else { fail sql.Error.Internal }
+        assert job_effect_key(third) == key
+        assert finish_job(third,212,"")?
+        assert sql"SELECT count(*) FROM receiver".scalar<i64>()? == 1
     }
 }
 

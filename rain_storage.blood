@@ -81,8 +81,8 @@ priv fn aws_stamp() -> str needs { std.sys.Clock } {
     std.time.format_civil(std.time.utc(std.sys.Clock.wall()),"%Y%m%dT%H%M%SZ")
 }
 
-priv fn object_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { sql.Error } {
-    let res = http.Client.execute(req) ?? fail sql.Error.Connection
+priv fn object_request(move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { sql.Error } {
+    let res = http.Client.execute(req.with_timeout(http.ClientTimeout { connect_ms:3000,headers_ms:8000,idle_ms:8000,total_ms:15000 })) ?? fail sql.Error.Connection
     if !res.is_ok() { fail sql.Error.Connection }
     res
 }
@@ -201,8 +201,8 @@ pub fn attach(space: str, id: i64, file: PendingFile) -> i64 needs { sql.Db, std
 @derive(sql.Row)
 priv struct ExternalObject { object_key: str, driver: str }
 
-priv fn source_bytes(space: str, id: i64, file: StoredFile) -> Vec<u8> needs { sql.Db, Storage } fails { sql.Error } {
-    if file.payload.is_empty() && sql"SELECT token,driver,hashes FROM rain_manifests WHERE space=$space AND record_id=$id".query_opt<Manifest>()? is .Some(m) { return read_parts(m,file.checksum)? }
+priv fn source_bytes(space: str, id: i64, file: StoredFile, work: Option<Job> = .None) -> Vec<u8> needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
+    if file.payload.is_empty() && sql"SELECT token,driver,hashes FROM rain_manifests WHERE space=$space AND record_id=$id".query_opt<Manifest>()? is .Some(m) { return read_parts(m,file.checksum,work)? }
     let bytes = if file.payload.is_empty() {
         let object = sql"SELECT object_key,driver FROM rain_objects WHERE space=$space AND record_id=$id".query_one<ExternalObject>()?
         if object.driver != Storage.driver() { fail sql.Error.Usage }
@@ -230,7 +230,63 @@ priv fn check_storage() -> u8 needs { Storage, sql.Db, std.sys.Random, std.sys.C
     0u8
 }
 
+@derive(sql.Row)
+priv struct Original { space: str, record_id: i64, byte_size: i64 }
+
+@derive(std.Json)
+priv struct Verification {
+    ok: bool = true, checked: i64 = 0, failed: i64 = 0, verified_bytes: i64 = 0,
+    first_failed_id: i64 = 0, first_failed_space: str = "",
+}
+
+priv fn verify_original(item: Original) -> bool needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
+    let space = item.space.clone()
+    let id = item.record_id
+    let size = item.byte_size
+    if size < 1 || size > STREAM_LIMIT { return false }
+    let file = sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id".query_one<StoredFile>()?
+    if !valid_filename(file.filename) { return false }
+    if file.payload.is_empty() && sql"SELECT token,driver,hashes FROM rain_manifests WHERE space=$space AND record_id=$id".query_opt<Manifest>()? is .Some(m) {
+        let sink: Vec<u8> = []
+        return scan_parts(m,file.checksum,false,mut sink)? == size
+    }
+    size <= UPLOAD_LIMIT.to_i64() && source_bytes(space,id,file)?.len().to_i64() == size
+}
+
+// Run on a quiescent restore. Paginate metadata, read at most one original at a time.
+priv fn verify_storage() -> Verification needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
+    let report = Verification {}
+    let previous = ""
+    let last = 0i64
+    loop {
+        let page = sql"SELECT space,record_id,byte_size FROM rain_files WHERE space>$previous OR (space=$previous AND record_id>$last) ORDER BY space,record_id LIMIT 64".query_as<Original>()?
+        if page.is_empty() { break }
+        for item in page {
+            previous = item.space.clone()
+            last = item.record_id
+            report.checked += 1
+            if verify_original(item) ?? false {
+                report.verified_bytes += item.byte_size
+            } else {
+                if report.ok {
+                    report.first_failed_id = last
+                    report.first_failed_space = previous.clone()
+                }
+                report.ok = false
+                report.failed += 1
+            }
+        }
+    }
+    if sql"SELECT count(*) FROM rain_files".scalar<i64>()? != report.checked { fail sql.Error.Internal }
+    report
+}
+
 priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    if args.len() == 2 && args[1] == "verify" {
+        let report = verify_storage()?
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8
+        return if report.ok { 0u8 } else { 1u8 }
+    }
     if args.len() == 2 && args[1] == "check" { return check_storage()? }
     let driver = Storage.driver()
     let now = job_clock()
@@ -311,9 +367,11 @@ priv fn process_variants(job: Job) -> bool needs { Storage, sql.Db, std.sys.Cloc
     let worker_id = job.id
     let attempt = job.attempt
     if sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id AND checksum=$checksum".query_opt<StoredFile>()? is .Some(file) {
-        let raw = source_bytes(space,id,file)?
+        let raw = source_bytes(space,id,file,.Some(job.clone()))?
+        if !renew_job(job,job_clock())? { return false }
         let source = try decode_variant(raw.view_of())
         for edge in [240u32,800u32] {
+            if !renew_job(job,job_clock())? { return false }
             let variant = "png-$edge"
             let png = match source { .Ok(src) => render_variant(src,edge) ?? [], .Err(_) => [] }
             let now = job_clock()
@@ -321,7 +379,6 @@ priv fn process_variants(job: Job) -> bool needs { Storage, sql.Db, std.sys.Cloc
         }
     }
     let at = job_clock()
-    if sql"SELECT count(*) FROM rain_jobs WHERE id=$worker_id AND lease_until>$at".scalar<i64>()? == 0 { return false }
     finish_job(job,at,"")?
 }
 
@@ -505,19 +562,37 @@ priv struct Manifest { token: str, driver: str, hashes: str }
 @derive(sql.Row)
 priv struct StoredPart { object_key: str, payload: Vec<u8> }
 
-priv fn read_parts(m: Manifest, checksum: str) -> Vec<u8> needs { sql.Db, Storage } fails { sql.Error } {
+priv fn read_parts(m: Manifest, checksum: str, work: Option<Job>) -> Vec<u8> needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
+    let bytes: Vec<u8> = []
+    let _ = scan_parts(m,checksum,true,mut bytes,work)?
+    bytes
+}
+
+priv fn scan_parts(m: Manifest, checksum: str, collect: bool, mut bytes: Vec<u8>, work: Option<Job> = .None) -> i64 needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
+    if m.hashes.is_empty() || m.hashes.len()%64 != 0 || m.hashes.len()/64 > STREAM_LIMIT.to_u64()/PART_BYTES { fail sql.Error.Internal }
     if m.driver != "database" && m.driver != Storage.driver() { fail sql.Error.Usage }
     if std.enc.hex_32(std.crypto.sha256(m.hashes)) != checksum { fail sql.Error.Internal }
     let token = m.token.clone()
-    let bytes: Vec<u8> = []
+    let size = 0i64
+    let start = std.sys.Clock.now()
+    let renew_at = job_clock()+15
     for i in 0..m.hashes.len()/64 {
+        if work is .Some(job) {
+            let now = job_clock()
+            if now >= renew_at {
+                if !renew_job(job,now)? { fail sql.Error.Usage }
+                renew_at = now+15
+            }
+        } else if collect && std.sys.Clock.now()-start > 25000000000 { fail sql.Error.Connection }
         let pos = (i*PART_BYTES).to_i64()
         let part = sql"SELECT object_key,payload FROM rain_parts WHERE token=$token AND position_bytes=$pos".query_one<StoredPart>()?
         let chunk = if m.driver == "database" { part.payload.clone() } else { Storage.fetch(part.object_key)? }
         if chunk.len() > PART_BYTES || std.enc.hex_32(std.crypto.sha256(chunk.view_of())) != m.hashes[i*64..i*64+64] { fail sql.Error.Internal }
-        bytes.push_bytes(chunk.view_of())
+        if chunk.is_empty() || (i+1 < m.hashes.len()/64 && chunk.len() != PART_BYTES) { fail sql.Error.Internal }
+        size += chunk.len().to_i64()
+        if collect { bytes.push_bytes(chunk.view_of()) }
     }
-    bytes
+    size
 }
 
 @derive(std.Json,sql.Row)
@@ -601,10 +676,28 @@ test "multipart publication moves external reservations and rejects damaged part
         assert (try attach("post",2,file)).is_err()
         assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 0
         assert download("post",1)?.status == 200
+        assert verify_storage()?.verified_bytes == 3
+        let _ = sql"UPDATE rain_files SET byte_size=4".exec()?
+        assert verify_storage()?.failed == 1
         detach("post",1)?
         assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM rain_parts".scalar<i64>()? == 0
         assert sql"SELECT count(*) FROM rain_manifests".scalar<i64>()? == 0
+    }
+}
+
+test "verify scans across pages and detects altered lengths and bytes without exposing names" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage } {
+        content_schema()?
+        let file = prepare_file("hidden.txt","abc")?
+        for i in 1..68 { attach("post",i.to_i64(),file)? }
+        let clean = verify_storage()?
+        assert clean.ok && clean.checked == 67 && clean.verified_bytes == 201
+        let _ = sql"UPDATE rain_files SET byte_size=7 WHERE record_id=65".exec()?
+        let _ = sql"UPDATE rain_files SET checksum='bad' WHERE record_id=66".exec()?
+        let result = verify_storage()?
+        assert !result.ok && result.failed == 2 && result.first_failed_id == 65
+        assert !std.json.encode(result).contains("hidden")
     }
 }
 

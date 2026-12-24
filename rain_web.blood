@@ -75,11 +75,16 @@ priv fn start_access(token: str, id: i64, now: i64) needs { sql.Db } fails { sql
     let _ = sql"INSERT INTO rain_access(token,account_id,seen_at,expires) VALUES($token,$id,$now,$expires)".exec()?
 }
 
-priv fn touch_access(raw: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let token = fingerprint(raw)
-    let now = web_now()
+@derive(sql.Row)
+priv struct ActiveSession { id: i64, name: str, seen_at: i64 }
+
+priv fn resolved_session(row: Option<ActiveSession>, token: str, now: i64, refresh: bool) -> Option<Principal> needs { sql.Db } fails { sql.Error } {
+    let .Some(current) = row else { return .None }
     let threshold = now-60
-    let _ = sql"UPDATE rain_access SET seen_at=$now WHERE token=$token AND seen_at<=$threshold".exec()?
+    if refresh && current.seen_at <= threshold {
+        let _ = sql"UPDATE rain_access SET seen_at=$now WHERE token=$token AND seen_at<=$threshold".exec()?
+    }
+    .Some(Principal { id:current.id, name:current.name.clone() })
 }
 
 priv fn revoke_access(token: str) needs { sql.Db } fails { sql.Error } {
@@ -148,7 +153,7 @@ priv fn admit_credential(name: str, now: i64) -> bool needs { sql.Db } fails { s
     charge(fingerprint(name),minute,6)?
 }
 
-priv const WEB_VERSION: i64 = 1
+priv const WEB_VERSION: i64 = 2
 
 priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
     if sql.Db.dialect() is .Postgres {
@@ -159,8 +164,8 @@ priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
 
 priv fn runtime_ready() -> bool needs { sql.Db } fails { sql.Error } {
     if runtime_version()? != WEB_VERSION { return false }
-    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash WHERE 1=0".scalar<i64>()?
-    content_ready()? && debug_ready()?
+    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash,rain_live WHERE 1=0".scalar<i64>()?
+    live_sequence()? >= 0 && content_ready()? && debug_ready()?
 }
 
 priv fn install_runtime() needs { sql.Db } fails { sql.Error } {
@@ -173,7 +178,7 @@ priv fn install_runtime() needs { sql.Db } fails { sql.Error } {
             provide { sql.InTx(tx.id()) } {
                 let version = WEB_VERSION
                 if sql"INSERT INTO rain_runtime(version) VALUES($version) ON CONFLICT DO NOTHING".exec()? == 1 {
-                    web_backfill()?
+                    if installed < 1 { web_backfill()? }
                 }
             }
         })?
@@ -193,6 +198,7 @@ priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
     access_schema()?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
+    live_schema()?
     activity_schema()?
     content_schema()?
     debug_schema()?
@@ -378,7 +384,7 @@ priv fn fingerprint(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(raw)) }
 
 pub service Sessions {
     fn issue(id: i64) -> str fails { sql.Error }
-    fn resolve(raw: str) -> Option<Principal> fails { sql.Error }
+    fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error }
     fn revoke(raw: str) fails { sql.Error }
 }
 
@@ -393,11 +399,12 @@ priv layer DatabaseSessions: Sessions needs { sql.Db, std.sys.Clock, std.sys.Ran
         start_access(token,id,now)?
         raw
     }
-    fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
+    fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error } {
         if raw.len() != 64 { return .None }
         let token = fingerprint(raw)
         let now = web_now()
-        sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id JOIN rain_access t ON t.account_id=a.id AND t.token=s.token WHERE s.token=$token AND s.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=a.id)".query_opt<Principal>()?
+        let row = sql"SELECT a.id AS id, a.name AS name,t.seen_at AS seen_at FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id JOIN rain_access t ON t.account_id=a.id AND t.token=s.token WHERE s.token=$token AND s.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=a.id)".query_opt<ActiveSession>()?
+        resolved_session(row,token,now,refresh)?
     }
     fn revoke(raw: str) fails { sql.Error } {
         let token = fingerprint(raw)
@@ -436,13 +443,14 @@ priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.C
         start_access(fingerprint(raw),id,now)?
         raw
     }
-    fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
+    fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error } {
         let .Some(c) = open_session(key,raw) else { return .None }
         let now = web_now()
         if c.expires <= now { return .None }
         let token = fingerprint(raw)
         let id = c.id
-        sql"SELECT id,name FROM rain_accounts WHERE id=$id AND EXISTS (SELECT 1 FROM rain_access WHERE token=$token AND account_id=$id AND seen_at>$now-1800 AND expires>$now) AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$id)".query_opt<Principal>()?
+        let row = sql"SELECT a.id AS id,a.name AS name,t.seen_at AS seen_at FROM rain_accounts a JOIN rain_access t ON t.account_id=a.id WHERE a.id=$id AND t.token=$token AND t.seen_at>$now-1800 AND t.expires>$now AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$id)".query_opt<ActiveSession>()?
+        resolved_session(row,token,now,refresh)?
     }
     fn revoke(raw: str) fails { sql.Error } {
         revoke_access(fingerprint(raw))?
@@ -795,6 +803,12 @@ priv fn registration_form(mode: str) -> Markup {
     form
 }
 
+// Revalidate after a potentially blocking read and before committing a staged write.
+pub fn still_authorized(user: Principal, req: http.Request) -> bool needs { Sessions, sql.Db } fails { sql.Error } {
+    let .Some(current) = Sessions.resolve(session_key(req),false)? else { return false }
+    current.id == user.id && web_allowed(current,req)?
+}
+
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
     needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
@@ -813,8 +827,7 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
         let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
         return response.with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
     }
-    let actor = Sessions.resolve(token)?
-    if actor.is_some() { touch_access(token)? }
+    let actor = Sessions.resolve(token,true)?
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
     if route == 0 {
         let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
@@ -850,11 +863,98 @@ priv fn guarded(req: http.Request, token: str, registration: str) -> http.Respon
     web_after(req,move response)
 }
 
+// The counter is locked until the enclosing transaction commits. PostgreSQL
+// sequence allocation alone would allow a later commit to overtake the cursor.
+priv fn live_schema() needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_live_clock(singleton INTEGER PRIMARY KEY, seq INTEGER NOT NULL); INSERT INTO rain_live_clock(singleton,seq) VALUES(1,0) ON CONFLICT DO NOTHING; CREATE TABLE IF NOT EXISTS rain_live(seq INTEGER PRIMARY KEY,topics TEXT NOT NULL,accounts TEXT NOT NULL)")?
+}
+
+priv fn live_sequence() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq FROM rain_live_clock WHERE singleton=1".scalar<i64>()?
+}
+
+/// Record body-free invalidations in the transaction that owns the change.
+/// Batch personal audiences and topic IDs so the journal has bounded rows.
+pub fn live_change(topics: Vec<i64>, accounts: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    for topic in topics { if topic < 0 { fail sql.Error.Usage } }
+    for account in accounts { if account <= 0 { fail sql.Error.Usage } }
+    let offset = 0u64
+    while offset < topics.len() || offset < accounts.len() {
+        let channels: Vec<i64> = []
+        let recipients: Vec<i64> = []
+        while offset < topics.len() || offset < accounts.len() {
+            if offset < topics.len() { channels.push(topics[offset]) }
+            if offset < accounts.len() { recipients.push(accounts[offset]) }
+            offset += 1
+            if offset%400 == 0 { break }
+        }
+        let ts = std.json.encode(channels)
+        let ids = std.json.encode(recipients)
+        let seq = sql"UPDATE rain_live_clock SET seq=seq+1 WHERE singleton=1 RETURNING seq".scalar<i64>()?
+        let _ = sql"INSERT INTO rain_live(seq,topics,accounts) VALUES($seq,$ts,$ids)".exec()?
+        if seq%64 == 0 {
+            let cutoff = seq-2048
+            let _ = sql"DELETE FROM rain_live WHERE seq<=$cutoff".exec()?
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct LiveRow { seq: i64, topics: str, accounts: str }
+
+priv struct Changes {
+    cursor: i64,
+    refresh: bool = false,
+    topics: Set<i64> = Set.new(),
+    accounts: Set<i64> = Set.new(),
+}
+
+// One bounded read per active hub, independent of connection count. A lagging
+// reader repairs a retention gap with one authorized refresh per peer.
+priv fn live_changes(cursor: i64) -> Changes needs { sql.Db } fails { sql.Error } {
+    if cursor < 0 { return Changes { cursor:live_sequence()?,refresh:true } }
+    let rows = sql"SELECT seq,topics,accounts FROM rain_live WHERE seq>$cursor ORDER BY seq LIMIT 64".query_as<LiveRow>()?
+    let changes = Changes { cursor }
+    for row in rows {
+        if row.seq != changes.cursor+1 { return Changes { cursor:live_sequence()?,refresh:true } }
+        let topics = std.json.decode<Vec<i64>>(row.topics) ?? fail sql.Error.Internal
+        let accounts = std.json.decode<Vec<i64>>(row.accounts) ?? fail sql.Error.Internal
+        for topic in topics { let _ = changes.topics.insert(topic) }
+        for id in accounts { let _ = changes.accounts.insert(id) }
+        changes.cursor = row.seq
+    }
+    changes
+}
+
 priv struct Watch {
-    personal: bool,
+    personal: bool = false,
     account: i64,
     token: str,
-    topic: i64,
+    topics: Vec<i64> = [],
+}
+
+priv fn parse_watch(raw: str, account: i64, token: str) -> Option<Watch> {
+    if account <= 0 || raw.is_empty() || raw.len() > 159 || raw.ends_with(",") { return .None }
+    let parts = raw.split(",")
+    if parts.len() > 8 { return .None }
+    let watch = Watch { account,token:token.clone() }
+    for item in parts {
+        if item == "me" {
+            if watch.personal { return .None }
+            watch.personal = true
+        } else {
+            let topic = std.num.parse_i64(item) ?? return .None
+            if topic < 0 || std.text.show(topic) != item || watch.topics.contains(topic) { return .None }
+            watch.topics.push(topic)
+        }
+    }
+    .Some(move watch)
+}
+
+priv fn affected(w: Watch, changes: Changes) -> bool {
+    if changes.refresh || (w.personal && changes.accounts.contains(w.account)) { return true }
+    for topic in w.topics { if changes.topics.contains(topic) { return true } }
+    false
 }
 
 priv struct Peer {
@@ -864,12 +964,11 @@ priv struct Peer {
     tx: std.bytes.Bytes,
     sent: u64 = 0,
     checked: u64 = 0,
+    stalled_until: u64 = 0,
     dirty: bool = false,
 }
 
 pub service Live {
-    fn publish(topic: i64)
-    fn notify(account: i64)
     fn revoke(token: str)
     fn reserve(id: http.ConnId, move watch: Watch) -> bool
     fn attach(move conn: http.DetachedConn)
@@ -877,17 +976,19 @@ pub service Live {
 }
 
 priv fn subscribed(w: Watch) -> bool needs { Sessions, sql.Db } {
-    let .Some(user) = Sessions.resolve(w.token) ?? return false else { return false }
+    let .Some(user) = Sessions.resolve(w.token,false) ?? return false else { return false }
     if user.id != w.account { return false }
-    w.personal || (web_subscribe(user, w.topic) ?? false)
+    for topic in w.topics { if !(web_subscribe(user,topic) ?? false) { return false } }
+    true
 }
 
 priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { Sessions, std.sys.Net, sql.Db } {
-    if p.dirty || now - p.checked >= 5000 {
+    if p.stalled_until != 0 && now >= p.stalled_until { return false }
+    if p.dirty || p.sent < p.tx.len() || now - p.checked >= 5000 {
         if !subscribed(p.watch) { return false }
         p.checked = now
     }
-    if p.dirty {
+    if p.dirty && p.tx.is_empty() {
         http.ws_encode_frame_into(mut p.tx,true,1,r#"{"event":"changed"}"#,.None)
         p.dirty = false
     }
@@ -911,8 +1012,8 @@ priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs 
     if p.tx.len() > 16384 { return false }
     if p.sent < p.tx.len() {
         match t.write(p.fd,p.tx,p.sent) {
-            .Moved { n } => { p.sent += n },
-            .Blocked => (),
+            .Moved { n } => { p.sent += n; p.stalled_until = 0 },
+            .Blocked => { if p.stalled_until == 0 { p.stalled_until = now+10000 } },
             _ => return false,
         }
         if p.sent == p.tx.len() { p.tx.clear(); p.sent = 0 }
@@ -920,9 +1021,29 @@ priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs 
     true
 }
 
+priv struct PendingSocket { generation: u32, watch: Watch }
+
+// Never attach an earlier socket to a later occupant of the same reactor slot.
+priv fn take_watch(mut pending: Map<u32,PendingSocket>, id: http.ConnId) -> Option<Watch> {
+    let .Some(item) = pending.get_view(id.slot) else { return .None }
+    if item.generation != id.gen { return .None }
+    let .Some(reserved) = pending.remove(id.slot) else { return .None }
+    .Some(reserved.watch)
+}
+
+test "a stale upgrade cannot acquire a new generation's subscription" {
+    let pending: Map<u32,PendingSocket> = Map.new()
+    pending.insert(4,PendingSocket { generation:2,watch:Watch { account:7,token:"fixture" } })
+    assert take_watch(mut pending,http.ConnId { slot:4,gen:1 }).is_none()
+    assert take_watch(mut pending,http.ConnId { slot:4,gen:2 }).is_some()
+    assert take_watch(mut pending,http.ConnId { slot:4,gen:2 }).is_none()
+}
+
 priv struct HubState {
     peers: Vec<Peer> = [],
-    pending: Map<u32,Watch> = Map.new(),
+    pending: Map<u32,PendingSocket> = Map.new(),
+    cursor: i64 = -1,
+    poll_at: u64 = 0,
 }
 
 priv fn close_all(move hub: std.sync.Mutex<HubState>) needs { std.sys.Net } {
@@ -935,18 +1056,6 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
     let state: std.sync.Mutex<HubState> = std.sync.Mutex.new(HubState {})
     defer close_all(move state)
 
-    fn publish(topic: i64) {
-        state.with { s =>
-            for p in mut s.peers { if !p.watch.personal && p.watch.topic == topic { p.dirty = true } }
-        }
-    }
-    fn notify(account: i64) {
-        state.with { s =>
-            for p in mut s.peers {
-                if p.watch.personal && p.watch.account == account { p.dirty = true }
-            }
-        }
-    }
     fn revoke(token: str) {
         state.with { s =>
             for p in mut s.peers { if p.watch.token == token { p.watch.token = ""; p.dirty = true } }
@@ -954,15 +1063,17 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
     }
     fn reserve(id: http.ConnId, move watch: Watch) -> bool {
         state.with { s =>
-            if s.peers.len() >= 256 { return false }
-            s.pending.insert(id.slot,watch.clone())
+            // A failed upgrade may release its reactor slot before detach.
+            let _ = s.pending.remove(id.slot)
+            if s.peers.len()+s.pending.len() >= 256 { return false }
+            s.pending.insert(id.slot,PendingSocket { generation:id.gen,watch:watch.clone() })
             true
         }
     }
     fn attach(move conn: http.DetachedConn) {
         let (id,fd,rx) = http.DetachedConn.into_raw(move conn)
         state.with { s =>
-            let .Some(watch) = s.pending.remove(id.slot) else { http.SocketTransport { listener: -1 }.close(fd); return }
+            let .Some(watch) = take_watch(mut s.pending,id) else { http.SocketTransport { listener: -1 }.close(fd); return }
             s.peers.push(Peer { fd, watch, rx: rx.clone(), tx: std.bytes.Bytes.new(), dirty: true })
         }
     }
@@ -970,6 +1081,22 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
         let now = std.sys.Clock.now() / 1000000
         let transport = http.SocketTransport { listener: -1 }
         state.with { s =>
+            if s.peers.is_empty() { s.cursor = -1; s.poll_at = 0; return }
+            if now >= s.poll_at {
+                s.poll_at = now+200
+                match try live_changes(s.cursor) {
+                    .Ok(batch) => {
+                        s.cursor = batch.cursor
+                        for p in mut s.peers { if affected(p.watch,batch) { p.dirty = true } }
+                    },
+                    .Err(_) => {
+                        for p in s.peers { transport.close(p.fd) }
+                        s.peers.clear()
+                        s.cursor = -1
+                        return
+                    },
+                }
+            }
             let i: u64 = 0
             while i < s.peers.len() {
                 if pump_peer(mut s.peers[i],now,transport) { i += 1 }
@@ -994,7 +1121,7 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
 priv fn observe(start: u64, route: u32, status: u16, request_id: str) needs { std.sys.Stdio, std.sys.Clock } {
     let elapsed = (std.sys.Clock.now() - start) / 1000
     let at = job_clock()
-    std.sys.Stdio.eprintln("{\"event\":\"http.request\",\"at\":$at,\"request_id\":\"$request_id\",\"route\":$route,\"status\":$status,\"duration_us\":$elapsed}")
+    std.sys.Stdio.eprintln("{\"event\":\"http.request\",\"at\":$at,\"request_id\":\"$request_id\",\"route\":$route,\"status\":$status,\"through_journal_us\":$elapsed}")
 }
 
 priv fn probe() -> http.Response needs { sql.Db } {
@@ -1002,7 +1129,7 @@ priv fn probe() -> http.Response needs { sql.Db } {
     http.Response.text(503,"unavailable")
 }
 
-priv layer RainStream(expected: str, authority: str, production: bool, recording: bool, registration: str): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
+priv layer RainStream(instance: str, expected: str, authority: str, production: bool, recording: bool, registration: str): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -1017,7 +1144,7 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
         Trace.reset()
         serial.set(serial.get()+1)
         let n = serial.get()
-        let request_id = "$start-$n"
+        let request_id = "$instance-$start-$n"
         let route = req.route_id()
         let token = session_key(req)
         let socket = req.route_id() == 900005
@@ -1033,16 +1160,15 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
         else if socket {
             Trace.mark(.Upgrade)
             let raw = req.param(0) ?? ""
-            let account = match Sessions.resolve(token) ?? .None {
+            let account = match Sessions.resolve(token,false) ?? .None {
                 .Some(actor) => actor.id,
                 .None => 0,
             }
-            let watch = Watch { token: token.clone(), account, personal: raw == "me", topic: std.num.parse_i64(raw) ?? -1 }
             let key = req.header("sec-websocket-key") ?? ""
-            if account > 0 && (watch.personal || watch.topic >= 0) && req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
+            if req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
-                && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
-                if recording { record_request(req,request_id,queries,101,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+                && parse_watch(raw,account,token) is .Some(watch) && subscribed(watch) && Live.reserve(id, watch.clone()) && http.write_websocket_upgrade(mut tx,key,"",date) {
+                if recording { record_request(req,request_id,queries,101,(std.sys.Clock.now()-start)/1000) catch { err => trace_write_failed(err) } }
                 observe(start,route,101,request_id)
                 return .UpgradeDetach
             }
@@ -1061,7 +1187,7 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
         }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
         if recording && route != 900007 && route != 900008 {
-            record_request(req,request_id,queries,response.status,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") }
+            record_request(req,request_id,queries,response.status,(std.sys.Clock.now()-start)/1000) catch { err => trace_write_failed(err) }
         }
         observe(start,route,response.status,request_id)
         http.write_response(mut tx,response.with_header("X-Request-ID",request_id).with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
@@ -1099,9 +1225,16 @@ priv fn dev_jobs(now: i64, recording: bool) needs { Storage, sql.Db, std.sys.Std
     for _ in 0..8 {
         let report = run_one("",now)?
         if report.id == 0 { break }
-        if recording { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+        if recording { record_attempt(report) catch { err => trace_write_failed(err) } }
         std.sys.Stdio.eprintln(std.json.encode(report))
     }
+}
+
+priv fn server_config() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("RAIN_PORT") ?? "3000"
+    let port = std.num.parse_u64(value) ?? 0
+    let limit = std.num.parse_u64(std.sys.Env.var("RAIN_HTTP_LIMIT") ?? "256") ?? 0
+    port > 0 && port <= 65535 && std.text.show(port) == value && limit >= 1 && limit <= 256
 }
 
 priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
@@ -1109,8 +1242,13 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
         std.sys.Stdio.eprintln("Set RAIN_REGISTRATION to closed, invite or open")
         fail SessionConfigError.Invalid
     }
-    let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://127.0.0.1:3000" }
-    let host = "127.0.0.1:3000"
+    if !server_config() {
+        std.sys.Stdio.eprintln("Use RAIN_PORT 1 to 65535 and RAIN_HTTP_LIMIT 1 to 256")
+        fail SessionConfigError.Invalid
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("RAIN_PORT") ?? "3000") ?? fail SessionConfigError.Invalid
+    let host = "127.0.0.1:$port"
+    let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://$host" }
     if production {
         let .Some(allowed) = origin_host(origin) else {
             std.sys.Stdio.eprintln("Production requires RAIN_ORIGIN=https://your.domain and a local TLS proxy")
@@ -1120,7 +1258,7 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
     }
     let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
     if store == "database" {
-        provide { DatabaseSessions } { serve_sessions(dev,production,origin,host)? }
+        provide { DatabaseSessions } { serve_sessions(dev,production,origin,host,port.to_u16())? }
         return
     }
     if store == "cookie" {
@@ -1128,7 +1266,7 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
         if encoded.len() == 64 {
             let key = std.enc.hex_decode_vec(encoded) ?? []
             if key.len() == 32 {
-                provide { CookieSessions(move key) } { serve_sessions(dev,production,origin,host)? }
+                provide { CookieSessions(move key) } { serve_sessions(dev,production,origin,host,port.to_u16())? }
                 return
             }
         }
@@ -1137,23 +1275,26 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
     fail SessionConfigError.Invalid
 }
 
-priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { std.sys.Env, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str, port: u16) needs { std.sys.Env, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
     if tracing(production) {
-        provide { Recorder } { serve_loop(dev,production,origin,host,true)? }
+        provide { Recorder } { serve_loop(dev,production,origin,host,port,true)? }
     } else {
-        provide { NoTrace } { serve_loop(dev,production,origin,host,false)? }
+        provide { NoTrace } { serve_loop(dev,production,origin,host,port,false)? }
     }
 }
 
-priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
-    provide { LiveHub, RainStream(origin,host,production,recording,registration_mode(production)) } {
+priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u16, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port"
+    provide { LiveHub, RainStream(instance,origin,host,production,recording,registration_mode(production)) } {
         let router = http.compile_stream_app()?
-        let listener = http.listen_on(http.LOOPBACK,3000)?
+        let listener = http.listen_on(http.LOOPBACK,port)?
+        std.sys.Stdio.eprintln("Rain • http://127.0.0.1:$port")
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener,true)?
         let raw = listener.borrow().raw_fd()
         let transport = http.SocketTransport { listener: raw }
-        let reactor = http.Reactor.open(http.Config { max_body: UPLOAD_LIMIT },raw,256)?
+        let limit = std.num.parse_u64(std.sys.Env.var("RAIN_HTTP_LIMIT") ?? "256") ?? 0
+        let reactor = http.Reactor.open(http.Config { max_body: UPLOAD_LIMIT, read_progress_ms:10000, linger_max_bytes:65536, max_requests:1000 },raw,limit)?
         defer reactor.close_sockets(transport)
         let cache = http.DateCache.new()
         let last_tick = -1i64
@@ -1199,23 +1340,30 @@ priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> 
 priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
     let first = Sessions.issue(1)?
     let second = Sessions.issue(1)?
-    assert Sessions.resolve(first)?.is_some()
+    assert Sessions.resolve(first,false)?.is_some()
+    let old = web_now()-61
+    let token = fingerprint(first)
+    let _ = sql"UPDATE rain_access SET seen_at=$old WHERE token=$token".exec()?
+    assert Sessions.resolve(first,false)?.is_some()
+    assert sql"SELECT seen_at FROM rain_access WHERE token=$token".scalar<i64>()? == old
+    assert Sessions.resolve(first,true)?.is_some()
+    assert sql"SELECT seen_at FROM rain_access WHERE token=$token".scalar<i64>()? == web_now()
     manage_access("suspend",1)?
     assert !active_account(1)?
-    assert Sessions.resolve(first)?.is_none()
+    assert Sessions.resolve(first,false)?.is_none()
     manage_access("resume",1)?
     assert active_account(1)?
-    assert Sessions.resolve(second)?.is_none()
+    assert Sessions.resolve(second,false)?.is_none()
     let third = Sessions.issue(1)?
     let cutoff = web_now()-1800
     let _ = sql"UPDATE rain_access SET seen_at=$cutoff".exec()?
-    assert Sessions.resolve(third)?.is_none()
+    assert Sessions.resolve(third,false)?.is_none()
     let current = Sessions.issue(1)?
     manage_access("revoke",1)?
-    assert Sessions.resolve(current)?.is_none()
+    assert Sessions.resolve(current,false)?.is_none()
     let fresh = Sessions.issue(1)?
     manage_access("reset",0)?
-    assert Sessions.resolve(fresh)?.is_none()
+    assert Sessions.resolve(fresh,false)?.is_none()
 }
 
 test "session lifecycle is enforced for database and encrypted cookies" {
@@ -1241,6 +1389,41 @@ test "invitations expire and a consumed code cannot be reused" {
         assert !admit_credential("Ada",120)?
         assert admit_credential("Another",120)?
         assert admit_credential("Ada",180)?
+    }
+}
+
+priv fn abort_live_change() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            live_change([7],[1])?
+            fail sql.Error.Usage
+        }
+    })?
+}
+
+test "live cursor respects rollback, duplicates, scoped refreshes and retention gaps" {
+    provide { WebTests } {
+        live_schema()?
+        assert (try abort_live_change()).is_err()
+        assert live_sequence()? == 0
+        for raw in ["",",","me,","me,me","1,1","-1","007","0,,1","1,2,3,4,5,6,7,8,9"] {
+            assert parse_watch(raw,1,"test").is_none()
+        }
+        let .Some(a) = parse_watch("me,0,7",1,"test") else { fail sql.Error.Internal }
+        let .Some(b) = parse_watch("me,0,8",2,"test") else { fail sql.Error.Internal }
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                live_change([7,7],[1,1])?
+                live_change([7],[1])?
+            }
+        })?
+        let changes = live_changes(0)?
+        assert changes.cursor == 2
+        assert affected(a,changes) && !affected(b,changes)
+        assert !affected(a,live_changes(2)?)
+        let _ = sql"DELETE FROM rain_live WHERE seq=1".exec()?
+        let gap = live_changes(0)?
+        assert gap.cursor == 2 && affected(b,gap)
     }
 }
 
@@ -1293,12 +1476,12 @@ test "encrypted sessions validate key, authenticity, expiry and revocation" {
             let raw = Sessions.issue(1)?
             assert raw != Sessions.issue(1)?
             assert open_session(other,raw).is_none()
-            assert Sessions.resolve(raw)?.is_some()
-            assert Sessions.resolve(old)?.is_none()
-            assert Sessions.resolve("${raw}00")?.is_none()
+            assert Sessions.resolve(raw,false)?.is_some()
+            assert Sessions.resolve(old,false)?.is_none()
+            assert Sessions.resolve("${raw}00",false)?.is_none()
             assert sql"SELECT count(*) FROM rain_sessions".scalar<i64>()? == 0
             Sessions.revoke(raw)?
-            assert Sessions.resolve(raw)?.is_none()
+            assert Sessions.resolve(raw,false)?.is_none()
         }
     }
 }

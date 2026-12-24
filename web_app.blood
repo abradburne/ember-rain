@@ -41,21 +41,40 @@ priv fn inbox(user: Principal, req: http.Request) -> http.Response needs { sql.D
     private_variant(http.Response.json(200,items))
 }
 
-priv fn change_activity(user: Principal, req: http.Request, id: i64, read: bool) -> http.Response needs { sql.Db, Live } fails { sql.Error } {
+// A room update and a message or receipt for that room must observe the
+// same membership order on every web process. SQLite already holds a writer lock.
+priv fn lock_room(id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        let _ = sql"SELECT id FROM rooms WHERE id=$id FOR UPDATE".scalar<i64>()?
+    }
+}
+
+priv fn change_activity(user: Principal, req: http.Request, id: i64, read: bool) -> http.Response needs { sql.Db } fails { sql.Error } {
     let .Some(room) = find_rooms(id)? else { return forbidden() }
     if read {
         let input = std.json.decode_bytes<Receipt>(req.body_bytes()) ?? return invalid_input()
         let .Some(post) = find_messages(input.message_id)? else { return invalid_input() }
         if post.room_id != id { return invalid_input() }
         sql.tx_write(|mut tx: sql.Tx| {
-            provide { sql.InTx(tx.id()) } { read_through(user.id,id,post.id)? }
+            provide { sql.InTx(tx.id()) } {
+                lock_room(id)?
+                if !member(user.id,id)? { fail sql.Error.Usage }
+                read_through(user.id,id,post.id)?
+                live_change([],[user.id])?
+            }
         })?
     } else {
         let input = std.json.decode_bytes<Involvement>(req.body_bytes()) ?? return invalid_input()
         if input.preference != "nothing" && input.preference != "everything" && input.preference != "mentions" { return invalid_input() }
-        set_preference(user.id,id,input.preference)?
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                lock_room(id)?
+                if !member(user.id,id)? { fail sql.Error.Usage }
+                set_preference(user.id,id,input.preference)?
+                live_change([],[user.id])?
+            }
+        })?
     }
-    Live.notify(user.id)
     http.Response.json(200,activity(user.id,id,default_alerts(room))?)
 }
 
@@ -311,11 +330,15 @@ priv fn direct(user: Principal, storage: str, ids: Vec<i64>) -> Room needs { sql
 
 priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid_input","Check the request fields") }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Trace, Storage, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Sessions, Trace, Storage, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let .Some(route) = typed_route(req) else { return forbidden() }
     if route is .Op_thumbnailAttachment(id) { return image_variant("messages",id,.Thumbnail)? }
     if route is .Op_previewAttachment(id) { return image_variant("messages",id,.Preview)? }
-    if route is .Op_downloadAttachment(id) { return download("messages",id)? }
+    if route is .Op_downloadAttachment(id) {
+        let response = download("messages",id)?
+        if !still_authorized(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
+        return response
+    }
     if route == .Op_searchMessages { return search_messages(user.id,req)? }
     if route == .Op_recentSearches { return http.Response.json(200,recent_searches(user.id)?) }
     if route == .Op_clearSearches { clear_searches(user.id)?; return http.Response.empty(204) }
@@ -347,17 +370,21 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         fields.require("visibility",input.visibility == "open" || input.visibility == "closed","invalid_choice")
         if !fields.errors.is_empty() { return fields.response() }
         let .Some(ids) = account_set(user.id,input.user_ids) else { return invalid_input() }
-        let previous = roster(edit)?
         let storage = nonce()?
         let room = sql.tx_write(|mut tx: sql.Tx| -> Room {
-            provide { sql.InTx(tx.id()) } { write_room(user,storage,input,ids,edit)? }
+            provide { sql.InTx(tx.id()) } {
+                if edit > 0 { lock_room(edit)? }
+                let previous = roster(edit)?
+                let changed = write_room(user,storage,input,ids,edit)?
+                if changed.visibility == "open" { live_change([0,changed.id],[])? }
+                else {
+                    let recipients = ids.clone()
+                    for m in previous { recipients.push(m.user_id) }
+                    live_change([changed.id],recipients)?
+                }
+                changed
+            }
         })?
-        if room.visibility == "open" { Live.publish(0) }
-        else {
-            for m in previous { Live.notify(m.user_id) }
-            for id in ids { Live.notify(id) }
-        }
-        Live.publish(room.id)
         return http.Response.json(if edit > 0 { 200 } else { 201 },summary(user,room)?)
     }
     if route == .Op_openDirect {
@@ -365,9 +392,12 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let .Some(ids) = account_set(user.id,input.user_ids) else { return invalid_input() }
         let storage = nonce()?
         let room = sql.tx_write(|mut tx: sql.Tx| -> Room {
-            provide { sql.InTx(tx.id()) } { direct(user,storage,ids)? }
+            provide { sql.InTx(tx.id()) } {
+                let opened = direct(user,storage,ids)?
+                live_change([],ids)?
+                opened
+            }
         })?
-        for id in ids { Live.notify(id) }
         return http.Response.json(200,summary(user,room)?)
     }
     if route is .Op_resumeAttachment(id) {
@@ -417,10 +447,12 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let fields = draft.validate()
         if !fields.errors.is_empty() { return fields.response() }
         let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
+        if pending.is_some() && !still_authorized(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
         Trace.mark(.Transaction)
-        let (post,members) = sql.tx_write(|mut tx: sql.Tx| -> (Message,Vec<Membership>) {
+        let post = sql.tx_write(|mut tx: sql.Tx| -> Option<Message> {
             provide { sql.InTx(tx.id()) } {
-                if !member(user.id,room.id)? { fail sql.Error.Usage }
+                lock_room(room.id)?
+                if !member(user.id,room.id)? { return .None }
                 let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
                 if pending is .Some(file) {
                     Trace.mark(.Attachment)
@@ -430,17 +462,19 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
                 let members = roster(room.id)?
                 deliver(saved,room,members,upload > 0)?
                 queue_message(saved)?
-                (move saved,move members)
+                let recipients: Vec<i64> = []
+                for m in members { if m.user_id != user.id { recipients.push(m.user_id) } }
+                live_change([room.id],recipients)?
+                .Some(saved)
             }
         })?
+        let .Some(message) = post else { Trace.mark(.PolicyDenied); return forbidden() }
         Trace.mark(.Committed)
-        for m in members { if m.user_id != user.id { Live.notify(m.user_id) } }
-        Live.publish(input.room_id)
         if form_request(req) {
             set_flash(flash_key(req),"Message sent")?
             return http.Response.empty(303).with_header("Location","/chat/${room.id}")
         }
-        return http.Response.json(201,post)
+        return http.Response.json(201,message)
     }
     forbidden()
 }

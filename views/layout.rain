@@ -13,8 +13,8 @@
 if(document.querySelector("#feed")){
 const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
 let selectedRoom=null,editing=null,direct=false
-let me=Rain.page.props.account_id,room=Rain.page.props.room_id,version=0,active=0,last='',stopped=false
-const sockets=new Map()
+let me=Rain.page.props.account_id,room=Rain.page.props.room_id,version=0,active=null,last='',stopped=false
+let socket=null,reconnect=0
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){
   const n=$('#notice')
@@ -154,34 +154,29 @@ function invalidate(){
   if(stopped||pulse)return
   pulse=setTimeout(()=>{pulse=0;refresh().catch(warn)},40)
 }
-const reconnecting=new Set()
+// One subscription covers the directory, this account and its current room.
+// The server sends a snapshot invalidation on every new connection.
 function watch(topic,attempt=0){
-  if(sockets.has(topic)||reconnecting.has(topic)||stopped)return
-  if(topic!==0&&topic!=='me'&&topic!==room)return
-  const ws=new WebSocket('/live/'+topic)
-  sockets.set(topic,ws)
+  if(stopped||active===topic&&(socket||reconnect))return
+  clearTimeout(reconnect);reconnect=0
+  socket?.close()
+  active=topic
+  const ws=new WebSocket('/live/me,0'+(topic?','+topic:''))
+  socket=ws
   let opened=0
-  ws.onopen=()=>{
-    opened=Date.now()
-    if(attempt)invalidate()
-  }
-  ws.onmessage=invalidate
+  ws.onopen=()=>{opened=Date.now()}
+  ws.onmessage=()=>{if(socket===ws)invalidate()}
   ws.onclose=()=>{
-    if(stopped||sockets.get(topic)!==ws)return
-    sockets.delete(topic)
-    if(active&&active===topic){
-      version++;active=0;feed.replaceChildren();box.disabled=true;last=''
+    if(stopped||socket!==ws)return
+    socket=null
+    if(topic&&room===topic){
+      version++;feed.replaceChildren();box.disabled=true;last=''
     }
+    // Reconcile membership before retrying the same subscription.
     if(opened&&Date.now()-opened>=10000)attempt=0
     const wait=Math.min(12000,800*2**Math.min(attempt,4))*(.75+Math.random()*.5)
-    reconnecting.add(topic)
-    setTimeout(()=>{
-      reconnecting.delete(topic)
-      if(stopped)return
-      watch(topic,attempt+1)
-      // Failed handshakes must still detect logout or loss of membership.
-      if(!opened)invalidate()
-    },wait)
+    reconnect=setTimeout(()=>{reconnect=0;watch(room,attempt+1)},wait)
+    invalidate()
   }
 }
 let displayed=0,reading='',boundary=0
@@ -298,10 +293,7 @@ async function paintRooms(retry=true){
   }
   $('#compose [name=room_id]').value=room
   if(location.pathname.startsWith('/chat/')&&location.pathname!=='/chat/'+room)history.replaceState(null,'',room?'/chat/'+room:'/')
-  if(active&&active!==room){
-    const old=sockets.get(active);sockets.delete(active);old?.close();active=0
-  }
-  if(room){active=room;watch(room)}
+  watch(room)
   if(windowRoom!==room){windowCursor='';windowRoom=room;focusPost=0;windowChanged=false}
   const pageQuery=windowCursor?'?cursor='+windowCursor:''
   let members=[]
@@ -409,7 +401,7 @@ $('#compose').onsubmit=async e=>{
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
-watch(0);watch('me');refresh().catch(warn)
+watch(room);refresh().catch(warn)
 }
 </script>
 </body></html>

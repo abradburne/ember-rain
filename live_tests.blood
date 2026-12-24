@@ -1,0 +1,46 @@
+namespace app
+
+test "one socket receives personal and room changes and loses access on removal" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("Owner")?
+        let member = test_session("Reader")?
+        let outside = test_session("Outsider")?
+        let reader = cookie_value(member,"rain_session")
+        let other = cookie_value(outside,"rain_session")
+        let .Some(a) = parse_watch("me,0,1",2,reader) else { fail sql.Error.Internal }
+        let .Some(b) = parse_watch("me,0",3,other) else { fail sql.Error.Internal }
+        assert !subscribed(a)
+        assert subscribed(b)
+        assert as_user(owner,.Post,"/rooms",r#"{"name":"Private","visibility":"closed","user_ids":[2]}"#).status == 201
+        assert subscribed(a)
+        let cursor = live_sequence()?
+        assert as_user(owner,.Post,"/messages",r#"{"room_id":1,"body":"Private detail"}"#).status == 201
+        let batch = live_changes(cursor)?
+        assert batch.cursor == cursor+1
+        assert affected(a,batch) && !affected(b,batch)
+        assert batch.accounts.contains(2) && !batch.accounts.contains(1)
+        assert batch.topics.contains(1) && !batch.topics.contains(0)
+        assert as_user(owner,.Put,"/rooms/1",r#"{"name":"Private","visibility":"closed","user_ids":[]}"#).status == 200
+        let removal = live_changes(batch.cursor)?
+        assert affected(a,removal) && !affected(b,removal)
+        assert !subscribed(a)
+        assert as_user(member,.Get,"/rooms/1/messages").status == 403
+    }
+}
+
+test "an invalidation failure rolls back messages, unread state and queued work" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("Owner")?
+        let _ = test_session("Reader")?
+        assert as_user(owner,.Post,"/rooms",r#"{"name":"Public","visibility":"open","user_ids":[]}"#).status == 201
+        let cursor = live_sequence()?
+        sql.exec_script("CREATE TRIGGER reject_change BEFORE INSERT ON rain_live BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        assert as_user(owner,.Post,"/messages",r#"{"room_id":1,"body":"Not sent"}"#).status >= 400
+        assert list_messages()?.is_empty()
+        assert activity(2,1,"mentions")?.unread == 0
+        assert sql"SELECT count(*) FROM rain_jobs".scalar<i64>()? == 0
+        assert live_sequence()? == cursor
+    }
+}

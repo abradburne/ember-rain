@@ -54,6 +54,13 @@ function pageQuery(cursor?: PageWindow): string {
   return '?cursor=' + cursor.direction + ':' + identifier(cursor.id,1)
 }
 
+export type LiveTopic = number | 'me'
+function liveTopics(input: LiveTopic | readonly LiveTopic[]): string {
+  const topics = Array.isArray(input) ? input : [input]
+  if (topics.length < 1 || topics.length > 8 || new Set(topics).size !== topics.length) throw new RangeError('Invalid subscription')
+  return topics.map(topic => topic === 'me' ? topic : identifier(topic, 0)).join(',')
+}
+
 // Bind only the payload currently passed to an upload action. The scope never
 // becomes part of the serialized body, and simultaneous uploads remain isolated.
 const uploadScopes = new WeakMap<object, {csrf?: string}>()
@@ -127,7 +134,7 @@ export const paths = {
   login: () => '/auth/login',
   me: () => '/auth/me',
   logout: () => '/auth/logout',
-  subscribe: (topic: number | 'me') => '/live/' + (topic === 'me' ? topic : identifier(topic, 0)),
+  subscribe: (topic: LiveTopic | readonly LiveTopic[]) => '/live/' + liveTopics(topic),
   list_users: () => '/users',
   list_rooms: () => '/rooms',
   create_rooms: () => '/rooms',
@@ -159,7 +166,7 @@ export const api = {
   login: (body: { "name": string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.login(), body),
   me: () => send<{ "id": number; "name": string }>('GET', paths.me()),
   logout: () => send<void>('POST', paths.logout()),
-  subscribe: (topic: number | 'me') => new WebSocket(paths.subscribe(topic)),
+  subscribe: (topic: LiveTopic | readonly LiveTopic[]) => new WebSocket(paths.subscribe(topic)),
   list_users: () => send<Array<{ "id": number; "name": string }>>('GET', paths.list_users()),
   list_rooms: () => send<Array<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>>('GET', paths.list_rooms()),
   create_rooms: (body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.create_rooms(), body),

@@ -50,10 +50,9 @@ priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { Stora
         return jobs_command(args)?
     } else {
         provide { RainApp } {
-            std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
             rain_serve(dev,production) catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
+                    std.sys.Stdio.eprintln("Rain • Cannot listen on configured port")
                     return 1u8
                 },
                 SessionConfigError.Invalid => return 1u8,

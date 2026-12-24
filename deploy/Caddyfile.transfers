@@ -1,0 +1,11 @@
+chat.example.org {
+	@transfer path /attachments/* /rooms/*/attachments /rooms/*/uploads/complete /rooms/*/uploads/part
+	reverse_proxy @transfer 127.0.0.1:3101 127.0.0.1:3102 {
+		lb_policy least_conn
+		unhealthy_request_count 4
+		transport http {
+			response_header_timeout 45s
+		}
+	}
+	reverse_proxy 127.0.0.1:3000
+}

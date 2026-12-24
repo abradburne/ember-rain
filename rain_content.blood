@@ -54,7 +54,7 @@ pub fn detach(space: str, id: i64) needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row)
 priv struct StoredFile { filename: str, checksum: str, payload: Vec<u8> }
 
-pub fn download(space: str, id: i64) -> http.Response needs { sql.Db, Storage } fails { sql.Error } {
+pub fn download(space: str, id: i64) -> http.Response needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error } {
     let .Some(file) = sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id".query_opt<StoredFile>()? else { return http.Response.empty(404) }
     let bytes = source_bytes(space,id,file)?
     if !valid_filename(file.filename) { fail sql.Error.Internal }
