@@ -15,7 +15,7 @@ web.json declares public operations. Set x-rain-route on custom handlers. In web
 
 Commit message, attachment, search index, unread state, job and live_change together. Keep read state and preferences scoped to the member. Test read-through ordering, mute, revocation and DM reuse. Exercise invitations, removal and denied subscriptions with WebTests and three isolated browser sessions. Raw model tests bypass policy. Use two RAIN_PORT values on one test database for cross-process updates.
 
-For create_messages reuse one random Idempotency-Key per send, account, room and trimmed body for up to 24 hours. Keep receipt creation, insertion and alerts in write_once under the room lock. Test duplicate delivery, 409, rollback, membership loss and maintenance in write_tests.blood. Run node bench/write-retries.mjs against a disposable build. Keep keys and drafts out of logs.
+For create_messages reuse one random Idempotency-Key per send, account, room and trimmed body for up to 24 hours. Keep the generated WriteKey object in memory. Use Rain.submit with the original form token. Keep receipt creation, insertion and alerts in write_once under the room lock. Test duplicate delivery, 409, rollback, membership loss and maintenance in write_tests.blood. Run node bench/write-retries.mjs against a disposable build. Keep keys and drafts out of logs.
 
 Test session expiry, suspension and revocation. Operators can check suspension, grants and pending recovery with `rain access status ID`. Verify identity privately before `rain access recover ID`. The single-use code expires in 15 minutes. Keep codes and invitations out of arguments, URLs, logs and transcripts.
 

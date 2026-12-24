@@ -651,18 +651,39 @@ priv const BROWSER: str = r####"<script>
     const res=await fetch(local(path),{...options,mode:'same-origin',credentials:'same-origin',cache:'no-store'})
     if(!res.ok){
       const data=await res.json().catch(()=>({}))
-      throw Object.assign(Error(data.message||'Request failed'),{status:res.status,errors:data.errors||[]})
+      throw Object.assign(Error(data.message||'Request failed'),{status:res.status,requestId:res.headers.get('X-Request-ID'),errors:data.errors||[]})
     }
     return res
   }
-  async function submit(form,button) {
+  const attempts=new WeakMap()
+  const newWriteKey=()=>crypto.randomUUID()
+  async function submit(form,button,options={}) {
     const action=local(button?.getAttribute('formaction')||form.action)
-    const data=Object.fromEntries(new FormData(form,button||undefined))
+    const fields=new FormData(form,button||undefined)
+    const data=options.body?{...options.body}:Object.fromEntries(fields)
     delete data._csrf
+    delete data._idempotency
     if(action.pathname==='/auth/login')delete data.invitation
-    const token=await (await request('/auth/csrf')).json()
-    const res=await request(action,{method:form.dataset.method||'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':token.token,'X-Rain-Form':'true'},body:JSON.stringify(data)})
-    return res.status===204?null:res.json()
+    const method=form.dataset.method||'POST'
+    const headers={'Content-Type':'application/json','X-Rain-Form':'true'}
+    const keys=fields.getAll('_idempotency'),field=form.elements.namedItem('_idempotency')
+    if(field||keys.length){
+      if(method!=='POST'||!(field instanceof HTMLInputElement)||keys.length!==1||!keys[0]||fields.getAll('_csrf').length!==1)
+        throw Error('Expected one write key and the original form CSRF token.')
+      const previous=attempts.get(form)
+      if(!previous||previous.key!==keys[0])attempts.set(form,{key:keys[0],started:Date.now()})
+      const age=Date.now()-attempts.get(form).started
+      if(age<0||age>=86340000)throw Object.assign(Error('Retry window expired. Check delivery before resending.'),{status:409})
+      headers['Idempotency-Key']=keys[0]
+      headers['X-CSRF-Token']=fields.get('_csrf')
+    }else headers['X-CSRF-Token']=(await (await request('/auth/csrf')).json()).token
+    const res=await request(action,{method,headers,signal:options.signal,body:JSON.stringify(data)})
+    const value=res.status===204?null:await res.json()
+    if(field&&field.value===keys[0]){
+      field.defaultValue=field.value=newWriteKey()
+      attempts.delete(form)
+    }
+    return value
   }
   document.addEventListener('submit',async event=>{
     const form=event.target
@@ -813,7 +834,7 @@ priv const BROWSER: str = r####"<script>
     }
     return json(complete,{token:grant.token})
   }
-  window.Rain={newWriteKey:()=>crypto.randomUUID(),multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
+  window.Rain={newWriteKey,multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()

@@ -195,7 +195,7 @@ priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = http.HtmlBuf.with_capacity(20545u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    let html = http.HtmlBuf.with_capacity(20646u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
     append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
     Markup { html:html.finish().into_str() }
 }
@@ -243,12 +243,9 @@ function warn(error){
     n.append(' ',copy)
   }
 }
-async function api(path,data,method='POST',writeKey){
-  // Tie message retries to this page's session even if another tab switches accounts.
-  const csrf=writeKey?$('#compose [name=_csrf]').value:data?(await api('auth/csrf')).token:''
-  const headers={'X-CSRF-Token':csrf,'Content-Type':'application/json'}
-  if(writeKey)headers['Idempotency-Key']=writeKey
-  const res=await fetch('/'+path,data?{method,headers,body:JSON.stringify(data),signal:writeKey?AbortSignal.timeout(15000):undefined}:{cache:'no-store'})
+async function api(path,data,method='POST'){
+  const csrf=data?(await api('auth/csrf')).token:''
+  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
@@ -617,9 +614,11 @@ async function paintRooms(retry=true){
 }
 // A lost response keeps only this draft's key in memory. Never resubmit on
 // reconnect or mistake a failed refresh for a failed write.
+const composer=$('#compose'),writeField=$('#compose [name=_idempotency]')
 const sendButton=$('#compose button[type=submit]')
 let attempt=null
 function clearAttempt(){
+  if(attempt&&writeField.value===attempt.key)writeField.defaultValue=writeField.value=Rain.newWriteKey()
   attempt=null;box.readOnly=false;sendButton.textContent='Send ↑'
 }
 box.oninput=()=>{if(attempt&&!box.readOnly&&box.value.trim()!==attempt.body)clearAttempt()}
@@ -627,15 +626,23 @@ box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefa
 $('#compose').onsubmit=async e=>{
   e.preventDefault();const body=box.value.trim(),to=room
   if(!body||box.disabled||box.readOnly)return
-  if(!attempt||attempt.to!==to||attempt.body!==body)attempt={to,body,key:Rain.newWriteKey(),started:Date.now()}
-  if(Date.now()-attempt.started>=86340000){warn(Error('Retry window expired. Check the conversation before composing again.'));return}
+  if(attempt&&(attempt.to!==to||attempt.body!==body))clearAttempt()
+  if(!attempt)attempt={to,body,key:writeField.value}
+  if(attempt.blocked){warn(attempt.blocked);return}
   const sent=attempt
   box.readOnly=true;sendButton.textContent='Sending…'
-  try{await api('messages',{room_id:to,body},'POST',sent.key)}
+  try{await Rain.submit(composer,undefined,{body:{room_id:to,body},signal:AbortSignal.timeout(15000)})}
   catch(err){
     if(sent!==attempt)return
-    box.readOnly=false;sendButton.textContent='Retry ↑'
-    warn(err.status?err:Error('Delivery uncertain. Retry this message without editing it.'))
+    box.readOnly=false
+    if(err.status>=400&&err.status<500&&err.status!==408&&err.status!==429){
+      sent.blocked=err
+      sendButton.textContent=err.status===409?'Check message':'Review'
+      warn(err)
+    }else{
+      sendButton.textContent='Retry ↑'
+      warn(err.status?err:Error('Delivery uncertain. Retry this message without editing it.'))
+    }
     return
   }
   if(sent!==attempt)return
@@ -3333,6 +3340,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-9P0mbTmVU40SstWhI8dMYU97WoTp826A0QxQGkD3HnE=' 'sha256-HILO1FP4x5MuyNkZ6WImAToQLcOE1T6KWnC0iw2cUKo='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-HkZRsWzG9tDynrMUqCavN/KvBRdxbSpLix5oWykDpWo=' 'sha256-Q+SDxaotI64YJIneORVl9RjsmSlgs/C2Ri0RJR76Sak='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "fe7c0f123d10ed86444bfa0801e7d4fe81f1016e440384eb1e95a51360511c27"
+priv const VIEW_VERSION: str = "924c580d2fcbb758d8a57ca161906785e187bb2edd4a7e23edfcb6b1c004e52e"

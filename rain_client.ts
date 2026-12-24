@@ -16,12 +16,8 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}, idempotencyKey?: string): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}, idempotencyKey?: WriteKey): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  if (idempotencyKey !== undefined) {
-    if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) throw new RangeError('Invalid Idempotency-Key')
-    headers['Idempotency-Key'] = idempotencyKey
-  }
   if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
   if (part) {
@@ -32,7 +28,19 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
     headers['Content-Type'] = 'application/octet-stream'
     headers['X-Rain-Filename'] = encodeURIComponent(file.name)
   } else if (body !== undefined) headers['Content-Type'] = 'application/json'
-  if (method !== 'GET') {
+  if (idempotencyKey !== undefined) {
+    const scope = writeScopes.get(idempotencyKey)
+    if (!scope) throw new TypeError('Pass a live handle from newWriteKey()')
+    const age = Date.now() - scope.created
+    if (age < 0 || age >= 86340000) throw new RangeError('Retry window expired. Check delivery before resending.')
+    const pending = scope.csrf ??= send<{ token: string }>('GET', '/auth/csrf').then(r => r.token)
+    try { headers['X-CSRF-Token'] = await pending }
+    catch (error) {
+      if (scope.csrf === pending) delete scope.csrf
+      throw error
+    }
+    headers['Idempotency-Key'] = scope.value
+  } else   if (method !== 'GET') {
     const upload = body instanceof Object ? uploadScopes.get(body) : undefined
     const token = upload?.csrf ?? (await send<{ token: string }>('GET', '/auth/csrf')).token
     if (upload) upload.csrf = token
@@ -51,7 +59,16 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   return data as T
 }
 
-export function newWriteKey(): string { return crypto.randomUUID() }
+// Opaque handles keep keys and CSRF tokens out of serialized state. The
+// first send pins the session even when concurrent calls share one handle.
+declare const writeBrand: unique symbol
+export type WriteKey = { readonly [writeBrand]: true }
+const writeScopes = new WeakMap<WriteKey, {value: string; created: number; csrf?: Promise<string>}>()
+export function newWriteKey(): WriteKey {
+  const key = Object.freeze({}) as WriteKey
+  writeScopes.set(key, {value:crypto.randomUUID(), created:Date.now()})
+  return key
+}
 
 export type PageWindow = {direction: 'before' | 'after' | 'around'; id: number}
 function pageQuery(cursor?: PageWindow): string {
@@ -178,7 +195,7 @@ export const api = {
   list_users: () => send<Array<{ "id": number; "name": string }>>('GET', paths.list_users()),
   list_rooms: () => send<Array<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>>('GET', paths.list_rooms()),
   create_rooms: (body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.create_rooms(), body),
-  create_messages: (body: { "room_id": number; "body": string }, idempotencyKey?: string) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body, false, undefined, idempotencyKey),
+  create_messages: (body: { "room_id": number; "body": string }, idempotencyKey?: WriteKey) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body, false, undefined, idempotencyKey),
   room_memberships: (id: number) => send<Array<{ "id": number; "user_id": number; "room_id": number; "name": string }>>('GET', paths.room_memberships(id)),
   room_messages: (id: number, cursor?: PageWindow) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('GET', paths.room_messages(id, cursor)),
   reviseRoom: (id: number, body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('PUT', paths.reviseRoom(id), body),

@@ -65,6 +65,75 @@ async function call(origin, actor, path, data, key, method='POST') {
   return {status:response.status,replayed,body,id:response.headers.get('x-request-id')}
 }
 
+// Run the generated TypeScript client against real listeners under Node 24.
+// Bind the relative browser URLs to our loopback origin and simulate a cookie
+// change in another tab. A retry must not create a post as the second actor.
+async function checkClient(origin, writer, other) {
+  const {api,newWriteKey,RainError} = await import('../rain_client.ts')
+  const realFetch = globalThis.fetch
+  let actor = writer, tokens = 0, posts = 0
+  globalThis.fetch = (path,options) => {
+    assert(path==='/auth/csrf' || path==='/messages')
+    if (path==='/auth/csrf') tokens++
+    else posts++
+    return realFetch(origin+path,{...options,headers:{...options.headers,Cookie:actor.cookie,Origin:origin}})
+  }
+  try {
+    const key = newWriteKey()
+    const draft = {room_id:2,body:'Generated client retry'}
+    assert.equal(JSON.stringify(key),'{}')
+    const messages = await Promise.all([api.create_messages(draft,key),api.create_messages(draft,key)])
+    assert.equal(messages[0].id,messages[1].id)
+    assert.equal(tokens,1)
+    actor = other
+    await assert.rejects(api.create_messages(draft,key),e=>e instanceof RainError && e.status===403)
+    await assert.rejects(api.create_messages(draft,JSON.parse(JSON.stringify(key))),TypeError)
+    assert.equal(posts,3)
+    assert.equal(tokens,1)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+// Invalidate an authenticated grant while a duplicate waits for the room
+// lock. Both providers must recheck it before returning the private result.
+async function revokeWhileWaiting(origin, actor) {
+  const body = {room_id:2,body:'In-flight retry'}
+  const key = randomUUID()
+  const submit = () => call(origin,actor,'/messages',body,key)
+  assert.equal((await submit()).status,201)
+  const locker = postgres
+    ? spawn('psql',['-XqAt','-v','ON_ERROR_STOP=1','-d',db],{env:pg})
+    : spawn('sqlite3',['-batch','-bail',env.RAIN_DB],{env})
+  await once(locker,'spawn')
+  const done = once(locker,'exit')
+  let response
+  try {
+    locker.stdin.write(postgres?'BEGIN; SELECT id FROM rooms WHERE id=2 FOR UPDATE;\n':'BEGIN IMMEDIATE; SELECT 2;\n')
+    const [ack] = await once(locker.stdout,'data',{signal:AbortSignal.timeout(5000)})
+    assert.equal(ack.toString().trim(),'2')
+    response = submit()
+    if (postgres) {
+      let waiting = false
+      for (let i=0;i<40 && !waiting;i++) {
+        await wait(10)
+        waiting = sql("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'") !== '0'
+      }
+      assert(waiting)
+    } else await wait(40)
+    locker.stdin.end('DELETE FROM rain_access WHERE account_id=2; COMMIT;\n')
+  } finally {
+    if (!locker.stdin.writableEnded) locker.stdin.end('ROLLBACK;\n')
+    const [code] = await done
+    assert.equal(code,0)
+  }
+  const denied = await response
+  assert(denied.status===403 || (!postgres && denied.status===401))
+  assert.equal(denied.replayed,null)
+  assert(!denied.body.includes(body.body))
+  return denied.status
+}
+
 async function register(origin,name) {
   const actor = {}
   const csrf = async () => JSON.parse((await call(origin,actor,'/auth/csrf')).body).token
@@ -146,11 +215,15 @@ try {
   assert(!blocked.body.includes(data.body))
   explain(blocked,'denied')
   assert.equal(sql('SELECT count(*) FROM messages'),'3')
-  for (let i=0;i<3;i++) assert(cli('jobs','run','chat').completed)
+  await checkClient(origins[0],writer,owner)
+  assert.equal(sql('SELECT count(*) FROM messages'),'4')
+  const inFlight = await revokeWhileWaiting(origins[0],writer)
+  assert.equal(sql('SELECT count(*) FROM messages'),'5')
+  for (let i=0;i<5;i++) assert(cli('jobs','run','chat').completed)
   sql('UPDATE rain_writes SET expires='+ (Math.floor(Date.now()/1000)-10))
   assert(cli('doctor').write_cleanup_lag_seconds>=10)
   console.log(JSON.stringify({ok:true,database:postgres?'postgres':'sqlite',session,listeners:2,clients,
-    creations:1,replays:clients-1,conflicts:mixed.filter(r=>r.status===409).length,revoked:blocked.status}))
+    creations:1,replays:clients-1,conflicts:mixed.filter(r=>r.status===409).length,revoked:blocked.status,inFlight}))
 } finally {
   await Promise.all(children.map(async child=>{
     if (child.exitCode!==null || child.signalCode!==null) return
