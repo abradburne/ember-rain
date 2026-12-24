@@ -58,3 +58,35 @@ test "timeline refresh checks the whole fragment and rechecks the audience" {
         assert denied.status == 403 && denied.header("X-Rain-Fragment").is_none()
     }
 }
+
+priv fn requires_feed_digest(node: std.json.DocNode, path: Vec<str>, step: u64) -> bool {
+    if step < path.len() {
+        let .Some(next) = node.get(path[step]) else { return false }
+        return requires_feed_digest(next,path,step+1)
+    }
+    let .Some(fields) = node.get("properties") else { return false }
+    let .Some(digest) = fields.get("feed_digest") else { return false }
+    let .Some(pattern) = digest.get("pattern") else { return false }
+    if pattern.as_str() != .Some(r#"^[0-9a-f]{64}$"#) { return false }
+    let .Some(required) = node.get("required") else { return false }
+    for i in 0..required.len() {
+        if required.at(i) is .Some(item) && item.as_str() == .Some("feed_digest") { return true }
+    }
+    false
+}
+
+test "chat requires the feed digest and sign-in has no feed" {
+    let contract = std.json.Doc.parse(web_contract())?
+    let path: Vec<str> = ["paths","/chat/{id}","get","responses","200","content","application/json","schema","properties","props"]
+    assert requires_feed_digest(contract.root(),path,0)
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let guest = http.call_req(http.TestReq.new(.Get,"/").header("X-Inertia","true")).body_text()?
+        assert guest.contains(r#""component":"SignIn""#) && guest.contains(r#""props":false"#)
+        assert !guest.contains("feed_digest")
+        let cookie = test_session("Ada")?
+        let welcome = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",cookie).header("X-Inertia","true")).body_text()?
+        assert welcome.contains(r#""room_id":0"#) && welcome.contains(r#""feed_digest":""#)
+    }
+}

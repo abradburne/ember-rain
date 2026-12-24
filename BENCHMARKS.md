@@ -1,5 +1,7 @@
 # Dynamic HTTP benchmarks
 
+[Paired room history and rendering results](bench/READS.md) cover both the gains on large rooms and the small-room latency cost.
+
 ## Sustained Ember traffic
 
 An Apple M4 Max running a release server and Node 24.20.0 on loopback, using the Data volume for all databases in this section. One signed-in account, one private conversation, 100 messages, tracing off, no TLS, no worker or connected peers. Each cell is one run on a fresh database. Writes ran for 30 seconds, reads for 15. All 799,063 measured requests passed. The earlier three-second measurements below used a different volume.

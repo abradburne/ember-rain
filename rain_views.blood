@@ -2473,11 +2473,17 @@ priv fn web_contract() -> str { r#####"{
                         },
                         "account_id": {
                           "type": "integer"
+                        },
+                        "feed_digest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "SHA-256 of the authorized feed HTML for conditional refreshes."
                         }
                       },
                       "required": [
                         "room_id",
-                        "account_id"
+                        "account_id",
+                        "feed_digest"
                       ]
                     },
                     "url": {
@@ -3263,4 +3269,4 @@ priv fn web_contract() -> str { r#####"{
 
 priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-UAxbLQdupmfkXmJRC4oaLz7jcMRMkYYFLMAOCibsAM8=' 'sha256-IwtPKOacxAP/jAWWH9RdtZs1rqCcOEyVX/jK6s8jGR4='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "3c43ed5bcb780d2958dff4cb525ff817a290c42f4751d0068953ff82ea5e709d"
+priv const VIEW_VERSION: str = "3ed5e885247c513f4c7473414ff8ee4592cb3b264ef53c99039238f199ecd530"

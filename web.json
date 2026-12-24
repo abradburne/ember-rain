@@ -1607,11 +1607,17 @@
                         },
                         "account_id": {
                           "type": "integer"
+                        },
+                        "feed_digest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "SHA-256 of the authorized feed HTML for conditional refreshes."
                         }
                       },
                       "required": [
                         "room_id",
-                        "account_id"
+                        "account_id",
+                        "feed_digest"
                       ]
                     },
                     "url": {

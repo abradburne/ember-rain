@@ -15,11 +15,11 @@ web.json declares public operations. Set x-rain-route on custom handlers. In web
 
 Commit message, attachment, search index, unread state, job and live_change together. Keep read state and preferences scoped to the member. Test read-through ordering, mute, revocation and DM reuse. Exercise invitations, removal and denied subscriptions with WebTests and three isolated browser sessions. Raw model tests bypass policy. Use two RAIN_PORT values on one test database for cross-process updates.
 
-Test session expiry, suspension and revocation. Reserve `rain access recover ID` for an operator after private identity verification. The single-use code expires in 15 minutes. Keep codes and invitations out of arguments, URLs, logs and transcripts.
+Test session expiry, suspension and revocation. Operators can check suspension, grants and pending recovery with `rain access status ID`. Verify identity privately before `rain access recover ID`. The single-use code expires in 15 minutes. Keep codes and invitations out of arguments, URLs, logs and transcripts.
 
 # Views and clients
 
-Edit views/*.rain and the persistent controller in views/layout.rain. Bind text via {@name} or textContent and compose compiled Markup with {+slots}. Run `rain views` after editing views or web.json. Commit rain_views.blood and rain_client.ts. Compare `rain client --compare BASELINE.json` and check view signatures with `rain views --check`. Use the generated API or fetch /auth/csrf with the same cookies and send X-CSRF-Token. Verify /chat/{id} as a document, HX-Request and X-Inertia. Check forms with JavaScript disabled, _csrf and same-origin Referrer-Policy.
+Edit views/*.rain and the persistent controller in views/layout.rain. Bind text via {@name} or textContent and compose compiled Markup with {+slots}. Run `rain views` after editing views or web.json. Commit rain_views.blood and rain_client.ts. Compare `rain client --compare BASELINE.json` and check view signatures with `rain views --check`. Use the generated API or fetch /auth/csrf with the same cookies and send X-CSRF-Token. Verify /chat/{id} as a document, HX-Request and X-Inertia. Recheck authorization before conditional fragment responses. Test unchanged feeds, removal and delayed replies. Check forms with JavaScript disabled, _csrf and same-origin Referrer-Policy.
 
 # Jobs, files and diagnostics
 
