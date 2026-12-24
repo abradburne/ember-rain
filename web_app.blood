@@ -92,8 +92,8 @@ priv fn web_after(req: http.Request, move response: http.Response) -> http.Respo
     response.with_header("Referrer-Policy",if page { "same-origin" } else { "no-referrer" })
 }
 
-@derive(std.Json, Copy)
-priv struct ChatProps { room_id: i64, account_id: i64 }
+@derive(std.Json)
+priv struct ChatProps { room_id: i64, account_id: i64, feed_digest: str }
 
 priv fn timeline(id: i64, unread: i64, account: i64, window: Window) -> Markup needs { sql.Db } fails { sql.Error } {
     let posts = message_list(id,account,window)?
@@ -132,8 +132,10 @@ priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Mark
     }
     if selected != 0 && !found { return forbidden() }
     let composer = view_compose(csrf,hidden_field("room_id",std.text.show(selected)))
-    let content = view_chat(composer,directs,timeline(selected,unread,user.id,.Latest)?,view_logout(csrf),user.name,channels,title)
-    render_page(req,"Chat",title,ChatProps { room_id: selected, account_id: user.id },content)?
+    let feed = timeline(selected,unread,user.id,.Latest)?
+    let props = ChatProps { room_id:selected, account_id:user.id, feed_digest:fragment_digest(feed) }
+    let content = view_chat(composer,directs,feed,view_logout(csrf),user.name,channels,title)
+    render_page(req,"Chat",title,props,content)?
 }
 
 priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup, signup_form: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {

@@ -686,6 +686,15 @@ priv const BROWSER: str = r####"<script>
     }finally{form.removeAttribute('aria-busy')}
   })
   const updates=new WeakMap(),fragments=new WeakMap()
+  // Called immediately after mounting this exact server-rendered snapshot.
+  function seedFragment(path,target,digest){
+    const node=typeof target==='string'?document.querySelector(target):target
+    const url=local(path).href
+    if(!node?.isConnected||!/^[0-9a-f]{64}$/.test(digest))throw Error('Invalid fragment snapshot')
+    updates.delete(node)
+    fragments.delete(node)
+    if(node.hasChildNodes())fragments.set(node,{url,digest,count:node.childNodes.length,children:new WeakSet(node.childNodes)})
+  }
   async function fragment(path,target,mode='replace',current=()=>true) {
     const node=typeof target==='string'?document.querySelector(target):target
     if(!node||!['replace','append','prepend','refresh'].includes(mode))throw Error('Invalid fragment target or mode')
@@ -720,9 +729,7 @@ priv const BROWSER: str = r####"<script>
     if(mode==='replace'||refresh)node.replaceChildren(t.content)
     else node[mode](t.content)
     const digest=res.headers.get('X-Rain-Fragment')
-    if(refresh&&node.hasChildNodes()&&/^[0-9a-f]{64}$/.test(digest)){
-      fragments.set(node,{url,digest,count:node.childNodes.length,children:new WeakSet(node.childNodes)})
-    }
+    if(refresh&&digest)seedFragment(url,node,digest)
     node.dispatchEvent(new CustomEvent('rain:fragment',{bubbles:true}))
     return true
   }
@@ -805,7 +812,7 @@ priv const BROWSER: str = r####"<script>
     }
     return json(complete,{token:grant.token})
   }
-  window.Rain={multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
+  window.Rain={multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()
@@ -923,12 +930,14 @@ priv fn fragment_response(move content: Markup) -> http.Response {
     private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html)))
 }
 
+priv fn fragment_digest(content: Markup) -> str { fingerprint(content.html) }
+
 /// Compare only after the handler authorizes and renders the current result.
 /// Keep the digest in request and response headers, outside URLs and traces.
 priv fn refresh_fragment(req: http.Request, move content: Markup) -> http.Response {
     let previous = req.header("x-rain-fragment") ?? ""
     if req.method() != .Get || previous.is_empty() { return fragment_response(move content) }
-    let digest = fingerprint(content.html)
+    let digest = fragment_digest(content)
     if previous == digest {
         return private_variant(http.Response.empty(204).with_header("X-Rain-Fragment",digest))
     }

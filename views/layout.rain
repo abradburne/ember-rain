@@ -14,6 +14,12 @@ if(document.querySelector("#feed")){
 const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
 let selectedRoom=null,editing=null,direct=false
 let me=Rain.page.props.account_id,room=Rain.page.props.room_id,version=0,active=null,last='',stopped=false
+let hydrateFeed=false
+function seedFeed(page){
+  if(!room)return
+  Rain.seedFragment('/rooms/'+room+'/messages',feed,page.props.feed_digest)
+  hydrateFeed=true
+}
 let socket=null,reconnect=0
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){
@@ -212,6 +218,7 @@ document.addEventListener('rain:render',event=>{
   room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   const incoming=new DOMParser().parseFromString(page.html,'text/html')
   feed.replaceChildren(...incoming.querySelector('#feed').childNodes)
+  seedFeed(page)
   $('#title').textContent=page.title
   $('#compose [name=room_id]').value=id
   refresh().catch(warn)
@@ -358,7 +365,9 @@ async function paintRooms(retry=true){
   const ids=feed.querySelectorAll('.message-id')
   displayed=Number(ids[ids.length-1]?.textContent||0)
   boundary=Number(ids[0]?.textContent||0)
-  if(replaced){
+  const decorate=replaced||hydrateFeed
+  hydrateFeed=false
+  if(decorate){
     for(const article of feed.querySelectorAll('article')){
       article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
       const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
@@ -375,8 +384,8 @@ async function paintRooms(retry=true){
     }
     if(top)feed.prepend(b);else feed.append(b)
   }
-  if(replaced&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
-  if(replaced&&windowCursor){
+  if(decorate&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
+  if(decorate&&windowCursor){
     if(displayed)paginate('Newer messages','after:'+displayed,false)
     paginate('Back to latest','',false)
     if(!ids.length)feed.querySelector('#empty')?.replaceChildren('No more messages in this direction.')
@@ -401,6 +410,7 @@ $('#compose').onsubmit=async e=>{
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
+seedFeed(Rain.page)
 // Fold the initial socket snapshot into the first directory refresh.
 watch(room);invalidate()
 }

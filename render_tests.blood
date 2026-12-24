@@ -35,6 +35,10 @@ test "timeline refresh checks the whole fragment and rechecks the audience" {
         assert first.status == 200 && first.body_text()?.contains("&lt;private&gt;")
         let digest = first.header("X-Rain-Fragment") ?? ""
         assert digest.len() == 64
+        let document = as_user(max,.Get,"/chat/1").body_text()?
+        assert document.contains(digest)
+        let visit = http.call_req(http.TestReq.new(.Get,"/chat/1").header("Cookie",max).header("X-Inertia","true"))
+        assert visit.body_text()?.contains(digest)
         let unchanged = refresh_timeline(max,digest)
         assert unchanged.status == 204 && unchanged.body.len() == 0
         assert (unchanged.header("X-Rain-Fragment") ?? "") == digest
@@ -45,8 +49,12 @@ test "timeline refresh checks the whole fragment and rechecks the audience" {
         assert updated.status == 200
         let current = updated.header("X-Rain-Fragment") ?? ""
         assert current.len() == 64 && current != digest
+        assert as_user(max,.Put,"/rooms/1/read",r#"{"message_id":2}"#).status == 200
+        let read = refresh_timeline(max,current)
+        assert read.status == 200 && (read.header("X-Rain-Fragment") ?? "") != current
+        let latest = read.header("X-Rain-Fragment") ?? ""
         assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed","user_ids":[3]}"#).status == 200
-        let denied = refresh_timeline(max,current)
+        let denied = refresh_timeline(max,latest)
         assert denied.status == 403 && denied.header("X-Rain-Fragment").is_none()
     }
 }

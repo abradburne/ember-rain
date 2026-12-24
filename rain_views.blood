@@ -195,7 +195,7 @@ priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = http.HtmlBuf.with_capacity(19063u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    let html = http.HtmlBuf.with_capacity(19321u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
     append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
     Markup { html:html.finish().into_str() }
 }
@@ -225,6 +225,12 @@ if(document.querySelector("#feed")){
 const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
 let selectedRoom=null,editing=null,direct=false
 let me=Rain.page.props.account_id,room=Rain.page.props.room_id,version=0,active=null,last='',stopped=false
+let hydrateFeed=false
+function seedFeed(page){
+  if(!room)return
+  Rain.seedFragment('/rooms/'+room+'/messages',feed,page.props.feed_digest)
+  hydrateFeed=true
+}
 let socket=null,reconnect=0
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){
@@ -423,6 +429,7 @@ document.addEventListener('rain:render',event=>{
   room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   const incoming=new DOMParser().parseFromString(page.html,'text/html')
   feed.replaceChildren(...incoming.querySelector('#feed').childNodes)
+  seedFeed(page)
   $('#title').textContent=page.title
   $('#compose [name=room_id]').value=id
   refresh().catch(warn)
@@ -569,7 +576,9 @@ async function paintRooms(retry=true){
   const ids=feed.querySelectorAll('.message-id')
   displayed=Number(ids[ids.length-1]?.textContent||0)
   boundary=Number(ids[0]?.textContent||0)
-  if(replaced){
+  const decorate=replaced||hydrateFeed
+  hydrateFeed=false
+  if(decorate){
     for(const article of feed.querySelectorAll('article')){
       article.querySelector('i').textContent=Array.from(article.querySelector('b').textContent)[0]||'?'
       const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
@@ -586,8 +595,8 @@ async function paintRooms(retry=true){
     }
     if(top)feed.prepend(b);else feed.append(b)
   }
-  if(replaced&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
-  if(replaced&&windowCursor){
+  if(decorate&&(ids.length===100||windowCursor&&boundary))paginate('Older messages','before:'+boundary,true)
+  if(decorate&&windowCursor){
     if(displayed)paginate('Newer messages','after:'+displayed,false)
     paginate('Back to latest','',false)
     if(!ids.length)feed.querySelector('#empty')?.replaceChildren('No more messages in this direction.')
@@ -612,6 +621,7 @@ $('#compose').onsubmit=async e=>{
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
+seedFeed(Rain.page)
 // Fold the initial socket snapshot into the first directory refresh.
 watch(room);invalidate()
 }
@@ -3251,6 +3261,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-/LCOQznj27LSPd2CmpbauusJ9YfNV6aaoI0BYoYijjM=' 'sha256-Hd2i4jaX5feCbQMpTJocJ59hAb9vPrZgZY2zaLMO/WQ='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-UAxbLQdupmfkXmJRC4oaLz7jcMRMkYYFLMAOCibsAM8=' 'sha256-IwtPKOacxAP/jAWWH9RdtZs1rqCcOEyVX/jK6s8jGR4='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "0be4deaaa74fb898b7be4b6ebabf2485c0a000aa390d55abd439186193f4227d"
+priv const VIEW_VERSION: str = "3c43ed5bcb780d2958dff4cb525ff817a290c42f4751d0068953ff82ea5e709d"
