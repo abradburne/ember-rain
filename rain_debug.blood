@@ -52,7 +52,13 @@ priv layer Recorder: Trace needs { std.sys.Clock } {
 }
 
 priv fn debug_schema() needs { sql.Db } fails { sql.Error } {
-    infrastructure("CREATE TABLE IF NOT EXISTS rain_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,event TEXT NOT NULL,request_id TEXT NOT NULL,method TEXT NOT NULL DEFAULT '',pattern TEXT NOT NULL DEFAULT '',route INTEGER NOT NULL DEFAULT 0,status INTEGER NOT NULL DEFAULT 0,duration_us INTEGER NOT NULL,stages TEXT NOT NULL,marks TEXT NOT NULL DEFAULT '[]',job_id INTEGER NOT NULL DEFAULT 0,attempt INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS rain_by_request ON rain_events(request_id,seq); CREATE TABLE IF NOT EXISTS rain_trace_jobs(seq INTEGER NOT NULL,job_id INTEGER NOT NULL,PRIMARY KEY(seq,job_id)); CREATE INDEX IF NOT EXISTS rain_by_job ON rain_trace_jobs(job_id)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,event TEXT NOT NULL,request_id TEXT NOT NULL,method TEXT NOT NULL DEFAULT '',pattern TEXT NOT NULL DEFAULT '',route INTEGER NOT NULL DEFAULT 0,status INTEGER NOT NULL DEFAULT 0,duration_us INTEGER NOT NULL,stages TEXT NOT NULL,marks TEXT NOT NULL DEFAULT '[]',job_id INTEGER NOT NULL DEFAULT 0,attempt INTEGER NOT NULL DEFAULT 0,queries INTEGER NOT NULL DEFAULT -1); CREATE INDEX IF NOT EXISTS rain_by_request ON rain_events(request_id,seq); CREATE TABLE IF NOT EXISTS rain_trace_jobs(seq INTEGER NOT NULL,job_id INTEGER NOT NULL,PRIMARY KEY(seq,job_id)); CREATE INDEX IF NOT EXISTS rain_by_job ON rain_trace_jobs(job_id)")?
+    let present = if sql.Db.dialect() is .Postgres {
+        sql"SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='rain_events' AND column_name='queries'".scalar<i64>()?
+    } else {
+        if sql"SELECT sql FROM sqlite_master WHERE type='table' AND name='rain_events'".scalar<str>()?.contains("queries") { 1i64 } else { 0i64 }
+    }
+    if present == 0 { infrastructure("ALTER TABLE rain_events ADD COLUMN queries INTEGER NOT NULL DEFAULT -1")? }
 }
 
 priv fn tracing(production: bool) -> bool needs { std.sys.Env } {
@@ -73,7 +79,7 @@ priv fn trim_events(seq: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM rain_events WHERE seq<=$cutoff".exec()?
 }
 
-priv fn record_request(req: http.Request, request_id: str, status: u16, elapsed: u64)
+priv fn record_request(req: http.Request, request_id: str, queries: i64, status: u16, elapsed: u64)
     needs { sql.Db, Trace, std.sys.Clock } fails { sql.Error }
 {
     let at = job_clock()
@@ -85,7 +91,7 @@ priv fn record_request(req: http.Request, request_id: str, status: u16, elapsed:
     let trail = Trace.snapshot()
     let stages = trail.stages.clone()
     let marks = std.json.encode(trail.marks)
-    let seq = sql"INSERT INTO rain_events(at,event,request_id,method,pattern,route,status,duration_us,stages,marks) VALUES($at,'http.request',$request_id,$method,$pattern,$route,$code,$duration,$stages,$marks) RETURNING seq".scalar<i64>()?
+    let seq = sql"INSERT INTO rain_events(at,event,request_id,method,pattern,route,status,duration_us,stages,marks,queries) VALUES($at,'http.request',$request_id,$method,$pattern,$route,$code,$duration,$stages,$marks,$queries) RETURNING seq".scalar<i64>()?
     if code < 400 {
         for i in 0..trail.jobs.len() {
             let job: i64 = trail.jobs[i]
@@ -139,6 +145,13 @@ priv fn watch_events(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Stdio, std.sy
         else if flag == "--route" { route = n }
         else { return debug_error("Unknown watch filter") }
     }
+    if cursor >= 0 {
+        let oldest = sql"SELECT coalesce(min(seq),0) FROM rain_events".scalar<i64>()?
+        if cursor < oldest-1 {
+            let newest = sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>()?
+            std.sys.Stdio.write_out("{\"schema_version\":1,\"event\":\"journal.gap\",\"after\":$cursor,\"oldest\":$oldest,\"newest\":$newest}\n") ?? return 1u8
+        }
+    }
     let ceiling = if once { sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>()? } else { std.i64.MAX }
     if cursor < 0 {
         cursor = if once || !trace.is_empty() { 0i64 } else { sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>()? }
@@ -178,6 +191,8 @@ priv fn hint(row: Event) -> str {
 
 priv fn explain(row: Event) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
     let seq = row.seq
+    let queries = sql"SELECT queries FROM rain_events WHERE seq=$seq".scalar<i64>()?
+    let provider = database_name()
     let jobs = sql"SELECT j.id,j.queue,j.worker,j.state,j.attempt,j.max_attempts,j.run_at FROM rain_jobs j JOIN rain_trace_jobs l ON l.job_id=j.id WHERE l.seq=$seq ORDER BY j.id".query_as<LinkedJob>()?
     let timeline = events_after(0,row.request_id,false,-1,std.i64.MAX)?
     let truncated = timeline.len() == 100
@@ -186,7 +201,7 @@ priv fn explain(row: Event) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Er
     let operation = operation_name(row)
     let source = request_source(row)
     let next = hint(row)
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"sql\":{\"provider\":\"$provider\",\"statements\":$queries},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     0u8
 }
 
@@ -201,12 +216,43 @@ priv fn unserved_jobs(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     lost
 }
 
+@derive(std.Json)
+priv struct Coverage { missing: Vec<str> = [], stale_ticks: Vec<str> = [] }
+
+priv fn coverage(now: i64, required: Vec<str>) -> Coverage needs { sql.Db } fails { sql.Error } {
+    let queues = required.clone()
+    let report = Coverage {}
+    for item in schedules() {
+        let name = item.name.clone()
+        let queue = item.spec.queue.clone()
+        if !queues.contains(queue) { queues.push(queue) }
+        let bucket = sql"SELECT coalesce(max(bucket),-1) FROM rain_ticks WHERE name=$name".scalar<i64>()?
+        if item.interval < 1 || bucket < 0 || bucket > now || now-bucket >= item.interval+30 { report.stale_ticks.push(name) }
+    }
+    for queue in queues {
+        let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE queue='' OR queue=$queue".scalar<i64>()?
+        if seen == 0 || seen < now-30 || seen > now+5 { report.missing.push(queue.clone()) }
+    }
+    report
+}
+
 priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let now = job_clock()
     let database = database_name()
     let driver = Storage.driver()
     let recording = tracing(production)
-    let schema = (ready() ?? false) && (content_ready() ?? false)
+    let schema = (ready() ?? false) && (runtime_ready() ?? false)
+    let runtime = runtime_report() ?? "null"
+    let oldest = sql"SELECT coalesce(min(seq),0) FROM rain_events".scalar<i64>() ?? -1
+    let newest = sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>() ?? -1
+    let mode = registration_mode(production)
+    let expected: Vec<str> = []
+    for raw in (std.sys.Env.var("RAIN_QUEUES") ?? "").split(",") {
+        let q = raw.trim()
+        if !q.is_empty() && !expected.contains(q) { expected.push(q.clone()) }
+    }
+    let report = coverage(now,expected) ?? Coverage { missing:["unknown"] }
+    let staffed = (!production && expected.is_empty()) || (report.missing.is_empty() && report.stale_ticks.is_empty())
     let journal = debug_ready() ?? false
     let lost = unserved_jobs(now) ?? -1
     let discarded = sql"SELECT count(*) FROM rain_jobs WHERE state='discarded'".scalar<i64>() ?? -1
@@ -214,15 +260,16 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
     let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
     let session = store == "database" || (store == "cookie" && (std.enc.hex_decode_vec(std.sys.Env.var("RAIN_SESSION_KEY") ?? "") ?? []).len() == 32)
     let origin = !production || origin_host(std.sys.Env.var("RAIN_ORIGIN") ?? "").is_some()
-    let ok = schema && journal && cleanup >= 0 && lost == 0 && discarded == 0 && session && origin
+    let ok = staffed && mode != "invalid" && schema && journal && cleanup >= 0 && lost == 0 && discarded == 0 && session && origin
     let next = if !schema || !journal || lost < 0 || discarded < 0 || cleanup < 0 { "Check rain status and migration history before running rain migrate" }
+        else if mode == "invalid" { "Set RAIN_REGISTRATION to closed, invite or open" }
         else if !session { "Check RAIN_SESSION_STORE and RAIN_SESSION_KEY" }
         else if !origin { "Set RAIN_ORIGIN to the public HTTPS origin" }
-        else if lost > 0 { "Check rain jobs health and start a worker for the affected queues" }
+        else if !staffed || lost > 0 { "Check rain jobs health and start a worker for the affected queues" }
         else if discarded > 0 { "Review rain jobs list before retrying discarded jobs" }
         else if cleanup > 0 { "Check rain storage explain and the cleanup schedule" }
         else { "No immediate action" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"schema_ready\":$schema,\"journal_ready\":$journal,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"runtime\":$runtime,\"registration\":\"$mode\",\"workers\":${std.json.encode(report)},\"single_web_process\":true,\"schema_ready\":$schema,\"journal_ready\":$journal,\"oldest\":$oldest,\"newest\":$newest,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }
 
@@ -265,13 +312,14 @@ priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace,
 }
 
 priv fn debug_command(name: str) -> bool {
-    name == "doctor" || name == "explain" || name == "watch" || name == "replay"
+    name == "access" || name == "doctor" || name == "explain" || name == "watch" || name == "replay"
 }
 
 priv fn debug_run(args: Vec<str>, production: bool) -> u8
-    needs { sql.Db, Storage, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { sql.Error }
+    needs { sql.Db, Storage, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { sql.Error }
 {
     let command = args[0].clone()
+    if command == "access" { return access_command(args)? }
     if command == "doctor" && args.len() == 1 { return doctor(production) }
     if command == "watch" { return watch_events(args)? }
     if args.len() != 2 || command == "doctor" { return debug_error("Expected explain or replay followed by a request ID") }
@@ -283,12 +331,12 @@ priv fn find_trace(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error 
     sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE request_id=$id AND event='http.request' ORDER BY seq DESC LIMIT 1".query_opt<Event>()?
 }
 
-priv fn replay_result(row: Event, emit_test: bool) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
+priv fn replay_result(row: Event, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
     if row.pattern.is_empty() || row.route == 900005 || row.route == 900007 || row.route == 900008 || row.stages.contains("OriginDenied") {
         return debug_error("Replay supports matched application routes after origin checks")
     }
     let input = replay_case(row)
-    if emit_test { return emit_replay(input) }
+    if emit_test { return emit_replay(input,output) }
     let result = replay_request(input) ?? return debug_error("Synthetic fixture failed. Check debug.blood")
     std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 1u8
     if result.matched { 0u8 } else { 2u8 }
@@ -323,19 +371,28 @@ priv fn replay_case(row: Event) -> ReplayCase {
     ReplayCase { method:row.method.clone(),pattern:row.pattern.clone(),status:row.status,stages:row.stages.clone() }
 }
 
-priv fn emit_replay(input: ReplayCase) -> u8 needs { std.sys.Stdio } {
+priv fn emit_replay(input: ReplayCase, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let fixture = std.json.encode(input)
     if fixture.contains("\"#####") { return debug_error("Unexpected fixture delimiter") }
     let hash = std.enc.hex_32(std.crypto.sha256(fixture))
     let name = hash[0..12].clone()
     let code = "namespace app\n\ntest \"synthetic request $name\" {\n    provide { WebTests } {\n        let input = std.json.decode<ReplayCase>(r#####\"${fixture}\"#####)?\n        let result = replay_request(input)?\n        assert result.status_match\n        assert result.stage_match\n    }\n}\n"
-    std.sys.Stdio.write_out(code) ?? return 1u8
+    if output.is_empty() { std.sys.Stdio.write_out(code) ?? return 1u8 }
+    else {
+        if !output.ends_with("_tests.blood") || output.len() > 80 { return debug_error("Expected a local NAME_tests.blood filename") }
+        for i in 0..output.len()-6 {
+            if !std.text.is_ascii_alnum(output.byte(i)) && output.byte(i) != '_' { return debug_error("Use only letters, digits and underscores") }
+        }
+        if std.sys.Fs.exists(output) ?? true { return debug_error("Choose a new test filename") }
+        std.sys.Fs.write_atomic(output,std.bytes.of_str(code)) ?? return debug_error("Could not write replay test")
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"file\":\"$output\"}\n") ?? return 1u8
+    }
     0u8
 }
 
 priv fn debug_ready() -> bool needs { sql.Db } fails { sql.Error } {
     let _ = sql"SELECT count(*) FROM rain_sessions s JOIN rain_accounts a ON a.id=s.account_id WHERE 1=0".scalar<i64>()?
-    let _ = sql"SELECT seq,request_id,marks FROM rain_events WHERE 1=0".query_as<EventMarker>()?
+    let _ = sql"SELECT seq,request_id,marks FROM rain_events WHERE queries<0 AND 1=0".query_as<EventMarker>()?
     let _ = sql"SELECT count(*) FROM rain_trace_jobs WHERE 1=0".scalar<i64>()?
     true
 }

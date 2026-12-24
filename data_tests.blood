@@ -68,12 +68,14 @@ test "messages commit jobs with no chat body and older retries cannot reverse re
         assert as_user(cookie,.Post,"/messages",body).status == 201
         assert as_user(cookie,.Post,"/messages",body).status == 201
         assert sql"SELECT count(*) FROM rain_jobs WHERE args LIKE '%sensitive%'".scalar<i64>()? == 0
+        let user = Principal { id:1,name:"Ada" }
+        assert directory(user)?[0].id == 1
+        assert sql"SELECT message_id FROM roomupdates WHERE room_id=1".scalar<i64>()? == 2
         let now = job_clock()
         let .Some(old) = claim_job("chat",now)? else { fail sql.Error.Internal }
         assert run_one("chat",now)?.completed
         assert execute_job(old,now)?
         assert sql"SELECT message_id FROM roomupdates WHERE room_id=1".scalar<i64>()? == 2
-        let user = Principal { id:1,name:"Ada" }
         assert directory(user)?[0].id == 1
         assert run_one("chat",now)?.id == 0
     }
@@ -89,6 +91,7 @@ test "enqueue failures roll back the comment and all unread state" {
         sql.exec_script("CREATE TRIGGER block_jobs BEFORE INSERT ON rain_jobs BEGIN SELECT RAISE(ABORT,'blocked'); END")?
         assert as_user(cookie,.Post,"/messages",r#"{"room_id":1,"body":"undo"}"#).status >= 400
         assert list_messages()?.is_empty()
+        assert sql"SELECT count(*) FROM roomupdates".scalar<i64>()? == 0
         assert activity(2,1,"everything")?.unread == 0
     }
 }
@@ -122,6 +125,8 @@ test "readiness detects drift and queue telemetry excludes arguments and future 
         assert probe().status == 503
         migrate()?
         web_schema()?
+        assert probe().status == 503
+        install_runtime()?
         assert probe().status == 200
         let _ = enqueue(JobSpec { worker:"bump",args:r#"{"private":"hidden"}"# },10)?
         let _ = enqueue(JobSpec { worker:"later",run_at:100 },10)?
@@ -136,5 +141,98 @@ test "readiness detects drift and queue telemetry excludes arguments and future 
         assert queue_metrics(101)?[0].expired == 1
         sql.exec_script("UPDATE schema_migrations SET checksum='drift' WHERE version=1")?
         assert probe().status == 503
+    }
+}
+
+test "directory uses four statements for 120 rooms and 6040 memberships" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let _ = test_session("Ana")?
+        for i in 2..61 {
+            let name = "User $i"
+            let _ = sql"INSERT INTO users(name) VALUES($name)".exec()?
+        }
+        for i in 1..121 {
+            let name = "Room $i"
+            let kind = if i <= 100 { "open" } else { "direct" }
+            let _ = sql"INSERT INTO rooms(name,creator_id,visibility,label) VALUES($name,1,$kind,'')".exec()?
+        }
+        let _ = sql"INSERT INTO memberships(room_id,user_id) SELECT r.id,u.id FROM rooms r CROSS JOIN users u WHERE r.id<=100 OR u.id=1 OR u.id=r.id-99".exec()?
+        assert sql"SELECT count(*) FROM memberships".scalar<i64>()? == 6040
+        let _ = sql"INSERT INTO messages(room_id,creator_id,body,sent_at) SELECT r.id,1,'post',u.id FROM rooms r CROSS JOIN users u WHERE u.id<=10".exec()?
+        let _ = sql"INSERT INTO rain_pending(account_id,topic,event_id,alert) SELECT 1,room_id,id,1 FROM messages".exec()?
+        set_preference(1,120,"nothing")?
+        let user = Principal { id:1,name:"Ana" }
+        provide { sql.QueryBudget(4) } {
+            let visible = directory(user)?
+            assert visible.len() == 120
+            assert visible[0].id == 120 && visible[0].name == "User 21"
+            assert visible[0].activity.preference == "nothing"
+            assert visible[1].activity.preference == "everything"
+            assert visible[119].activity.preference == "mentions"
+            for row in visible {
+                assert row.activity.unread == 10 && row.activity.alerts == 10
+                assert row.activity.latest_id > row.activity.first_id
+            }
+            assert sql.QueryBudgetCtrl.used() == 4
+        }
+        let _ = sql"DELETE FROM memberships WHERE room_id=120 AND user_id=1".exec()?
+        let _ = sql"DELETE FROM rain_pending WHERE topic=119".exec()?
+        set_preference(1,119,"mentions")?
+        let reduced = directory(user)?
+        assert reduced.len() == 119 && reduced[0].id == 119
+        assert reduced[0].activity.unread == 0 && reduced[0].activity.preference == "mentions"
+    }
+}
+
+test "delivery batches per-recipient preferences and never reopens a receipt" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ids: Vec<i64> = []
+        let targets: Set<i64> = Set.new()
+        for i in 1..403 {
+            let id = i.to_i64()
+            let name = "Reader $i"
+            let _ = sql"INSERT INTO rain_accounts(name,salt,digest) VALUES($name,'fixture','fixture')".exec()?
+            ids.push(id)
+            if id != 4 { let _ = targets.insert(id) }
+        }
+        set_preference(2,5,"nothing")?
+        set_preference(4,5,"everything")?
+        read_through(3,5,81)?
+        provide { sql.QueryBudget(2) } {
+            record_activity_batch(ids,5,81,1,targets,"mentions")?
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+        record_activity_batch(ids,5,81,1,targets,"mentions")?
+        assert sql"SELECT count(*) FROM rain_pending".scalar<i64>()? == 400
+        assert activity(1,5,"mentions")?.unread == 0
+        assert activity(2,5,"mentions")?.alerts == 0
+        assert activity(3,5,"mentions")?.unread == 0
+        assert activity(4,5,"mentions")?.alerts == 1
+        assert activity(402,5,"mentions")?.alerts == 1
+    }
+}
+
+test "activity scopes exclude omitted topics even with duplicate IDs and across the batch boundary" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let _ = test_session("Viewer")?
+        for topic in [1i64,2,3,401,402,403] { record_activity(1,topic,7,2,true,"mentions")? }
+        set_preference(1,2,"nothing")?
+        let sparse = preload_activity(1,[3,1,1])?
+        assert sparse.len() == 2 && !sparse.contains(2)
+        assert preload_activity(1,[])?.is_empty()
+        let ids: Vec<i64> = []
+        for i in 1..402 { ids.push(i.to_i64()) }
+        provide { sql.QueryBudget(4) } {
+            let dense = preload_activity(1,ids)?
+            assert dense.len() == 4 && dense.contains(401) && !dense.contains(402)
+            assert loaded_activity(dense,2,"everything").preference == "nothing"
+            assert sql.QueryBudgetCtrl.used() == 4
+        }
     }
 }

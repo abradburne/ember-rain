@@ -23,7 +23,7 @@ Back up any existing database before migrating. Use http://127.0.0.1:3000 in sep
 - **Private rooms** are visible only to selected people. Choose + beside Rooms, select Private and pick members. The creator can edit the roster or change visibility. New members can read earlier messages. Opening a private room shares its entire history.
 - **Direct messages** use + beside Directs. Choose one or multiple people. The same participant set always opens the same thread. Choose nobody to write to yourself. Changing a direct's audience or promoting it to a shared room is forbidden.
 
-These are server-enforced access controls. Messages are stored as plaintext in the selected database without end-to-end encryption. Registration is open. This prototype uses loopback HTTP and Blood's pre-alpha, unaudited cryptography. Use test data and restrict access.
+These are server-enforced access controls. Messages are stored as plaintext in the selected database without end-to-end encryption. Development defaults to open registration. Production requires RAIN_REGISTRATION set to closed, invite or open. In invite mode generate a private single-use code with `rain access invite`. It expires in 24 hours. Use `rain access suspend ID`, `rain access resume ID` and `rain access revoke ID` for account control. This prototype uses loopback HTTP and Blood's pre-alpha, unaudited cryptography. Use test data and restrict access.
 
 ## Agent workflow
 
@@ -49,7 +49,7 @@ The sidebar counts unread messages. Orange badges, the notification list and the
 
 ## Web clients and sessions
 
-Run `rain migrate` to install runtime tables, including cookie revocations. The default SQLite session provider needs no secret. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and revocation list in SQLite. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
+Run `rain migrate` to install runtime tables, including active session fingerprints. Upgrading signs everyone out. Sessions expire after 30 minutes idle or eight hours total. The default SQLite session provider needs no secret. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and active fingerprint in the configured database. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
 
 Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in and logout. Use the same cookies throughout and refresh the token after authentication changes. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
 
@@ -61,7 +61,7 @@ Rain's layout owns the persistent browser controller. Page visits preserve socke
 
 ## Jobs and deployment
 
-`rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat` and `rain jobs run images`. Each message commits unread state and a chat job with the message ID in one transaction. The worker advances conversation activity monotonically. Directs reorder on the next directory fetch after processing. During worker downtime the order can lag while messages and unread counts remain available. Hourly maintenance removes expired session, revocation and flash rows and completed or cancelled jobs older than seven days.
+`rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat` and `rain jobs run images`. Each message commits unread state and a chat job with the message ID in one transaction. The same transaction advances conversation order. The worker can safely repeat the update. Hourly maintenance removes expired session, access and flash rows and completed or cancelled jobs older than seven days.
 
 Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat`, `./rain-app jobs health images` and `./rain-app jobs health maintenance`. Keep registration behind an access gate.
 
@@ -77,7 +77,7 @@ Use **+** in the composer, drop a file onto the timeline or paste a file. Confir
 
 Files over 512 KiB and up to 32 MiB use resumable parts. Choose **Pause upload** or reload, then select the same file in the same conversation within 24 hours. Ember resumes from the last confirmed part. If the connection drops while finishing, check the timeline first. Image messages keep their download link while the images queue generates both previews. Run `rain storage explain` for partial uploads and `rain storage explain messages 42` for a specific message.
 
-Use **Search chats** or Cmd/Ctrl+K. Results include messages and filenames across your current rooms and directs. Selecting a result opens its conversation and highlights it when it is in the most recent 100 messages. Older matches remain readable in search. Use Clear to remove recent queries. File selection and search need JavaScript. The server renders download links for authenticated members, including without JavaScript.
+Use **Search chats** or Cmd/Ctrl+K. Results include messages and filenames across your current rooms and directs. Selecting a result loads the matching window, including older messages. Use Older, Newer or Back to latest to move through history. Historical windows do not automatically acknowledge messages. The room messages API accepts ?cursor=around:42, before:42 or after:42 with a message ID from that room. Use Clear to remove recent queries. File selection and search need JavaScript. The server renders download links for authenticated members, including without JavaScript.
 
 | Route | Contract |
 | --- | --- |

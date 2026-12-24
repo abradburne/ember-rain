@@ -268,11 +268,14 @@ priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.C
 @derive(Copy)
 pub enum Variant { Thumbnail, Preview }
 
-priv fn render_variant(bytes: [u8], edge: u32) -> Vec<u8> fails { image.Error } {
+priv fn decode_variant(bytes: [u8]) -> image.Image fails { image.Error } {
     let caps = image.Caps { max_pixels:6000000,max_chunks:1024 }
     let head = image.inspect(bytes,caps)?
     if !(head.format is .Png | .Jpeg | .Webp | .Gif) || head.w > 8192 || head.h > 8192 { fail image.Error.Unsupported }
-    let src = image.decode(bytes,caps)?
+    image.decode(bytes,caps)?
+}
+
+priv fn render_variant(src: view image.Image, edge: u32) -> Vec<u8> fails { image.Error } {
     if src.w <= edge && src.h <= edge { return image.png_encode(src)? }
     let longest = if src.w > src.h { src.w } else { src.h }
     let w = src.w * edge / longest
@@ -309,9 +312,10 @@ priv fn process_variants(job: Job) -> bool needs { Storage, sql.Db, std.sys.Cloc
     let attempt = job.attempt
     if sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id AND checksum=$checksum".query_opt<StoredFile>()? is .Some(file) {
         let raw = source_bytes(space,id,file)?
+        let source = try decode_variant(raw.view_of())
         for edge in [240u32,800u32] {
             let variant = "png-$edge"
-            let png = render_variant(raw.view_of(),edge) ?? []
+            let png = match source { .Ok(src) => render_variant(src,edge) ?? [], .Err(_) => [] }
             let now = job_clock()
             let _ = sql.exec("INSERT INTO rain_variants(space,record_id,checksum,variant,payload) SELECT space,record_id,checksum,?,? FROM rain_files WHERE space=? AND record_id=? AND checksum=? AND EXISTS (SELECT 1 FROM rain_jobs WHERE id=? AND attempt=? AND state='executing' AND lease_until>?) ON CONFLICT(space,record_id,variant) DO UPDATE SET checksum=excluded.checksum,payload=excluded.payload",[sql.text(variant),sql.bytes(png.view_of()),sql.text(space),sql.int(id),sql.text(checksum),sql.int(worker_id),sql.int(attempt),sql.int(now)])?
         }
@@ -376,10 +380,10 @@ test "direct upload grants bind identity, scope, content and one committed recor
 }
 
 test "image derivatives reject active markup and re-encode without upscaling" {
-    assert (try render_variant("<svg/>",240)).is_err()
+    assert (try decode_variant("<svg/>")).is_err()
     let src = image.Image { w:2,h:1,pixels:[0u8,0u8,255u8,255u8,255u8,0u8,0u8,255u8] }
     let png = image.png_encode(src)?
-    let result = render_variant(png.view_of(),240)?
+    let result = render_variant(decode_variant(png.view_of())?,240)?
     let header = image.inspect(result.view_of(),image.Caps.default())?
     assert header.format == .Png && header.w == 2 && header.h == 1
 }
@@ -524,11 +528,16 @@ priv struct ImageWork { id: i64, state: str, attempt: i64, run_at: i64, lease_un
 
 @derive(std.Json)
 priv struct StorageReport {
+    cleanup: Vec<CleanupDue>,
     schema_version: i64 = 1, at: i64, worker_seen_at: i64, incomplete: i64, awaiting_completion: i64,
     expired: i64, streams: Vec<StreamProgress>, images: Vec<ImageWork>, next: str,
 }
 
+@derive(std.Json,sql.Row)
+priv struct CleanupDue { driver: str, due: i64 }
+
 priv fn storage_report(now: i64) -> StorageReport needs { sql.Db } fails { sql.Error } {
+    let cleanup = sql"SELECT driver,count(*) AS due FROM rain_gc WHERE due<=$now GROUP BY driver ORDER BY driver".query_as<CleanupDue>()?
     let streams = sql"SELECT driver,received,byte_size,expires FROM rain_streams ORDER BY expires LIMIT 30".query_as<StreamProgress>()?
     let incomplete = sql"SELECT count(*) FROM rain_streams WHERE received<byte_size AND expires>$now".scalar<i64>()?
     let awaiting = sql"SELECT count(*) FROM rain_streams WHERE received=byte_size AND expires>$now".scalar<i64>()?
@@ -537,10 +546,11 @@ priv fn storage_report(now: i64) -> StorageReport needs { sql.Db } fails { sql.E
     let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE queue IN ('','images')".scalar<i64>()?
     let next = if !jobs.is_empty() && (seen == 0 || seen < now-30) { "rain jobs health images" }
         else if !jobs.is_empty() { "rain jobs list images" }
+        else if !cleanup.is_empty() { "Check the listed storage drivers before running rain storage prune for each" }
         else if expired > 0 { "Review expired streams before rain storage prune" }
         else if incomplete+awaiting > 0 { "Resume with the same file, account and scope" }
         else { "No outstanding multipart or image work" }
-    StorageReport { at:now,worker_seen_at:seen,incomplete,awaiting_completion:awaiting,expired,streams,images:jobs,next }
+    StorageReport { cleanup,at:now,worker_seen_at:seen,incomplete,awaiting_completion:awaiting,expired,streams,images:jobs,next }
 }
 
 @derive(std.Json)

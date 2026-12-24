@@ -10,19 +10,21 @@ priv fn default_alerts(room: Room) -> str {
     "mentions"
 }
 
-priv fn mentioned(body: str, name: str) -> bool {
-    let text = " $body "
-    for mark in ["\n","\r","\t",",",".","!","?",":",";","(",")"] { text = text.replace(mark," ") }
-    text.contains(" @$name ") || body.contains("@{$name}")
-}
-
 priv fn deliver(post: Message, room: Room, members: Vec<Membership>, attachment: bool) needs { sql.Db } fails { sql.Error } {
-    let readers = preload_memberships_user_id(members)?
-    for m in members {
-        if m.user_id == post.creator_id { continue }
-        let .Some(reader) = readers.get_view(m.user_id) else { fail sql.Error.Internal }
-        record_activity(reader.id,room.id,post.id,post.creator_id,!attachment && mentioned(post.body,reader.name),default_alerts(room))?
+    let accounts: Vec<i64> = []
+    let targets: Set<i64> = Set.new()
+    for m in members { accounts.push(m.user_id) }
+    if !attachment && post.body.contains("@") {
+        let text = " ${post.body} "
+        for mark in ["\n","\r","\t",",",".","!","?",":",";","(",")"] { text = text.replace(mark," ") }
+        let readers = preload_memberships_user_id(members)?
+        for m in members {
+            let .Some(reader) = readers.get_view(m.user_id) else { fail sql.Error.Internal }
+            let name = reader.name.clone()
+            if text.contains(" @$name ") || post.body.contains("@{$name}") { let _ = targets.insert(reader.id) }
+        }
     }
+    record_activity_batch(accounts,room.id,post.id,post.creator_id,targets,default_alerts(room))?
 }
 
 priv fn inbox(user: Principal, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -32,7 +34,7 @@ priv fn inbox(user: Principal, req: http.Request) -> http.Response needs { sql.D
     }
     if wants_fragment(req) {
         let html = Markup { html: "<ul id=\"notifications\">" }
-        for item in items { html.append(view_alert(std.text.show(item.id),item.name,std.text.show(item.activity.alerts))) }
+        for item in items { html.append(view_alert(std.text.show(item.activity.alerts),std.text.show(item.id),item.name)) }
         html.html.push("</ul>")
         return fragment_response(html)
     }
@@ -74,17 +76,17 @@ priv fn web_after(req: http.Request, move response: http.Response) -> http.Respo
 @derive(std.Json, Copy)
 priv struct ChatProps { room_id: i64, account_id: i64 }
 
-priv fn timeline(id: i64, unread: i64) -> Markup needs { sql.Db } fails { sql.Error } {
-    let posts = message_list(id)?
+priv fn timeline(id: i64, unread: i64, account: i64, window: Window) -> Markup needs { sql.Db } fails { sql.Error } {
+    let posts = message_list(id,account,window)?
     let feed = Markup {}
     if posts.is_empty() {
-        if id == 0 { return view_empty("Start a conversation","Use + to create a room or send a direct message.") }
-        return view_empty("Start the conversation","Send the first message here.")
+        if id == 0 { return view_empty("Use + to create a room or send a direct message.","Start a conversation") }
+        return view_empty("Send the first message here.","Start the conversation")
     }
     for i in 0..posts.len() {
         let post = posts[posts.len()-1-i]
         if post.id == unread { feed.append(view_divider()) }
-        feed.append(view_message(std.text.show(post.id),view_byline(post.author,std.text.show(post.sent_at)),post.body,file_link(post.id,post.byte_size,post.body)))
+        feed.append(view_message(post.body,view_byline(post.author,std.text.show(post.sent_at)),file_link(post.id,post.byte_size,post.body),std.text.show(post.id)))
     }
     feed
 }
@@ -111,13 +113,13 @@ priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Mark
     }
     if selected != 0 && !found { return forbidden() }
     let composer = view_compose(csrf,hidden_field("room_id",std.text.show(selected)))
-    let content = view_chat(channels,directs,user.name,view_logout(csrf),title,timeline(selected,unread)?,composer)
+    let content = view_chat(composer,directs,timeline(selected,unread,user.id,.Latest)?,view_logout(csrf),user.name,channels,title)
     render_page(req,"Chat",title,ChatProps { room_id: selected, account_id: user.id },content)?
 }
 
-priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup, signup_form: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if actor is .Some(user) { return chat_page(req,user,0,csrf)? }
-    render_page(req,"SignIn","Sign in · Ember",false,view_signin(csrf))?
+    render_page(req,"SignIn","Sign in · Ember",false,view_signin(csrf,signup_form))?
 }
 
 priv fn web_registered(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
@@ -126,8 +128,15 @@ priv fn web_registered(id: i64, name: str) needs { sql.Db } fails { sql.Error } 
 }
 
 // Existing rooms gained an empty visibility column. Only those and explicitly open rooms are public.
+priv fn web_backfill() needs { sql.Db } fails { sql.Error } {
+    grant_open_rooms()?
+    seed_updates()?
+    seed_search()?
+}
+
 priv fn grant_open_rooms() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("INSERT INTO memberships(room_id,user_id) SELECT r.id,u.id FROM rooms r CROSS JOIN users u WHERE r.visibility='' ON CONFLICT DO NOTHING; UPDATE rooms SET visibility='open',label=name WHERE visibility=''")?
+    let _ = sql"INSERT INTO memberships(room_id,user_id) SELECT r.id,u.id FROM rooms r CROSS JOIN users u WHERE r.visibility='' ON CONFLICT DO NOTHING".exec()?
+    let _ = sql"UPDATE rooms SET visibility='open',label=name WHERE visibility=''".exec()?
 }
 
 priv fn member(user_id: i64, room_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -202,30 +211,55 @@ priv fn roster(room_id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Err
     query.all()?
 }
 
-priv fn summary(user: Principal, room: Room) -> Summary needs { sql.Db } fails { sql.Error } {
+@derive(sql.Row)
+priv struct DirectName { room_id: i64, name: str }
+
+// The visible rooms query determines the audience. Load counterpart names in user ID order.
+priv fn direct_names(account: i64, rooms: Vec<Room>) -> Map<i64,Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let names: Map<i64,Vec<str>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rooms.len() {
+        if rooms[i].visibility == "direct" { keys.push(rooms[i].id) }
+        if keys.is_empty() || (keys.len() < 400 && i+1 != rooms.len()) { continue }
+        let ids = sql.list(keys.view_of())
+        let people = sql"SELECT m.room_id AS room_id,u.name AS name FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.room_id IN $ids AND m.user_id<>$account ORDER BY m.room_id,m.user_id".query_as<DirectName>()?
+        for person in people {
+            let bucket = names.remove(person.room_id) ?? []
+            bucket.push(person.name.clone())
+            names.insert(person.room_id,move bucket)
+        }
+        keys.clear()
+    }
+    names
+}
+
+priv fn room_summary(user: Principal, room: Room, names: Vec<str>, move state: Activity) -> Summary {
     let name = if room.label.is_empty() { room.name.clone() } else { room.label.clone() }
     if room.visibility == "direct" {
-        let names: Vec<str> = []
-        let members = roster(room.id)?
-        let people = preload_memberships_user_id(members)?
-        for m in members {
-            if m.user_id != user.id {
-                if people.get_view(m.user_id) is .Some(other) { names.push(other.name.clone()) }
-            }
-        }
         name = if names.is_empty() { user.name.clone() } else { std.text.join(names,", ") }
     }
     let kind = if room.visibility.is_empty() { "open" } else { room.visibility.clone() }
     Summary { id: room.id, name, visibility: move kind, creator_id: room.creator_id,
-        activity: activity(user.id,room.id,default_alerts(room))?,
-        manage: room.creator_id == user.id && room.visibility != "direct" }
+        activity: move state, manage: room.creator_id == user.id && room.visibility != "direct" }
+}
+
+priv fn summary(user: Principal, room: Room) -> Summary needs { sql.Db } fails { sql.Error } {
+    let names = direct_names(user.id,[room.clone()])?
+    room_summary(user,room,names.remove(room.id) ?? [],activity(user.id,room.id,default_alerts(room))?)
 }
 
 priv fn directory(user: Principal) -> Vec<Summary> needs { sql.Db } fails { sql.Error } {
     let id = user.id
     let list = sql"SELECT r.* FROM rooms r LEFT JOIN roomupdates u ON u.room_id=r.id WHERE r.id IN (SELECT room_id FROM memberships WHERE user_id=$id) ORDER BY CASE WHEN r.visibility='direct' THEN coalesce(u.message_id,0) ELSE 0 END DESC,r.id DESC".query_as<Room>()?
+    let topics: Vec<i64> = []
+    for room in list { topics.push(room.id) }
+    let states = preload_activity(id,topics)?
+    let names = direct_names(id,list)?
     let result: Vec<Summary> = []
-    for room in list { result.push(summary(user,room)?) }
+    for room in list {
+        let state = loaded_activity(states,room.id,default_alerts(room))
+        result.push(room_summary(user,room,names.remove(room.id) ?? [],move state))
+    }
     result
 }
 
@@ -295,11 +329,12 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
     if route is .Op_room_memberships(id) { return http.Response.json(200,roster(id)?) }
     if route is .Op_chat(id) { return chat_page(req,user,id,csrf_field(req,""))? }
     if route is .Op_room_messages(id) {
+        let window = page_window(req) ?? return invalid_input()
         if wants_fragment(req) {
             let a = activity(user.id,id,"mentions")?
-            return fragment_response(timeline(id,a.first_id)?)
+            return fragment_response(timeline(id,a.first_id,user.id,window)?)
         }
-        return private_variant(http.Response.json(200,message_list(id)?))
+        return private_variant(http.Response.json(200,message_list(id,user.id,window)?))
     }
     if route is .Op_readThrough(id) { return change_activity(user,req,id,true)? }
     if route is .Op_setInvolvement(id) { return change_activity(user,req,id,false)? }
@@ -382,9 +417,8 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let fields = draft.validate()
         if !fields.errors.is_empty() { return fields.response() }
         let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
-        let members = roster(room.id)?
         Trace.mark(.Transaction)
-        let post = sql.tx_write(|mut tx: sql.Tx| -> Message {
+        let (post,members) = sql.tx_write(|mut tx: sql.Tx| -> (Message,Vec<Membership>) {
             provide { sql.InTx(tx.id()) } {
                 if !member(user.id,room.id)? { fail sql.Error.Usage }
                 let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
@@ -393,9 +427,10 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
                     Trace.link(attach("messages",saved.id,file)?)
                 }
                 index_text("messages",saved.id,saved.body)?
+                let members = roster(room.id)?
                 deliver(saved,room,members,upload > 0)?
                 queue_message(saved)?
-                saved
+                (move saved,move members)
             }
         })?
         Trace.mark(.Committed)

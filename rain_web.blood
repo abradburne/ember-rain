@@ -45,6 +45,7 @@ test "scope and account set normalization" {
 priv struct Credentials {
     name: str,
     password: str,
+    invitation: Option<str> = .None,
 }
 
 @derive(sql.Row)
@@ -54,9 +55,143 @@ priv struct CredentialRow {
     digest: str,
 }
 
+priv fn registration_mode(production: bool) -> str needs { std.sys.Env } {
+    let mode = std.sys.Env.var("RAIN_REGISTRATION") ?? if production { "" } else { "open" }
+    if mode == "closed" || mode == "invite" || mode == "open" { mode } else { "invalid" }
+}
+
+priv fn access_schema() needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_suspended(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS rain_access(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,seen_at INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_access_account ON rain_access(account_id); CREATE INDEX IF NOT EXISTS rain_access_expiry ON rain_access(expires); CREATE TABLE IF NOT EXISTS rain_invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_attempts(subject TEXT PRIMARY KEY, minute INTEGER NOT NULL, hits INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_runtime(version INTEGER PRIMARY KEY)")?
+}
+
+priv fn active_account(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM rain_accounts WHERE id=$id AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$id)".scalar<i64>()? == 1
+}
+
+// Only an authenticated HTTP request refreshes the idle clock. Socket polling never does.
+priv fn start_access(token: str, id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
+    let expires = now+28800
+    let _ = sql"DELETE FROM rain_access WHERE expires <= $now".exec()?
+    let _ = sql"INSERT INTO rain_access(token,account_id,seen_at,expires) VALUES($token,$id,$now,$expires)".exec()?
+}
+
+priv fn touch_access(raw: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let token = fingerprint(raw)
+    let now = web_now()
+    let threshold = now-60
+    let _ = sql"UPDATE rain_access SET seen_at=$now WHERE token=$token AND seen_at<=$threshold".exec()?
+}
+
+priv fn revoke_access(token: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM rain_access WHERE token=$token".exec()?
+}
+
+priv fn manage_access(action: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            if action == "reset" {
+                let _ = sql"DELETE FROM rain_access".exec()?
+                let _ = sql"DELETE FROM rain_sessions".exec()?
+                let _ = sql"DELETE FROM rain_invites".exec()?
+            } else {
+                if action == "suspend" {
+                    let _ = sql"INSERT INTO rain_suspended(account_id) VALUES($id) ON CONFLICT DO NOTHING".exec()?
+                }
+                let _ = sql"DELETE FROM rain_access WHERE account_id=$id".exec()?
+                let _ = sql"DELETE FROM rain_sessions WHERE account_id=$id".exec()?
+                if action == "resume" {
+                    let _ = sql"DELETE FROM rain_suspended WHERE account_id=$id".exec()?
+                }
+            }
+        }
+    })?
+}
+
+priv fn take_invite(raw: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if raw.len() != 64 { return false }
+    let token = fingerprint(raw)
+    sql"DELETE FROM rain_invites WHERE token=$token AND expires>$now RETURNING expires".scalar_opt<i64>()?.is_some()
+}
+
+priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if args.len() == 2 && args[1] == "invite" {
+        let raw = nonce()?
+        let token = fingerprint(raw)
+        let now = web_now()
+        let expires = now+86400
+        let _ = sql"DELETE FROM rain_invites WHERE expires<=$now".exec()?
+        let _ = sql"INSERT INTO rain_invites(token,expires) VALUES($token,$expires)".exec()?
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"invite\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
+        return 0u8
+    }
+    if args.len() != 3 { return debug_error("Expected access invite, suspend ID, resume ID, revoke ID or reset --all") }
+    let action = args[1].clone()
+    let id = std.num.parse_i64(args[2]) ?? 0
+    if action == "reset" && args[2] == "--all" {
+        manage_access(action,0)?
+    } else if id > 0 && (action == "suspend" || action == "resume" || action == "revoke") {
+        if sql"SELECT count(*) FROM rain_accounts WHERE id=$id".scalar<i64>()? != 1 { return debug_error("Unknown account") }
+        manage_access(action,id)?
+    } else { return debug_error("Invalid access operation or account ID") }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"action\":\"$action\",\"account_id\":$id}\n") ?? return 1u8
+    0u8
+}
+
+priv fn charge(subject: str, minute: i64, limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO rain_attempts(subject,minute,hits) VALUES($subject,$minute,1) ON CONFLICT(subject) DO UPDATE SET hits=CASE WHEN rain_attempts.minute=excluded.minute THEN rain_attempts.hits+1 ELSE 1 END,minute=excluded.minute RETURNING hits".scalar<i64>()? <= limit
+}
+
+priv fn admit_credential(name: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let minute = now/60
+    let _ = sql"DELETE FROM rain_attempts WHERE minute<$minute".exec()?
+    if !charge("service",minute,60)? { return false }
+    charge(fingerprint(name),minute,6)?
+}
+
+priv const WEB_VERSION: i64 = 1
+
+priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        if sql"SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='rain_runtime'".scalar<i64>()? == 0 { return 0 }
+    } else if sql"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='rain_runtime'".scalar<i64>()? == 0 { return 0 }
+    sql"SELECT coalesce(max(version),0) FROM rain_runtime".scalar<i64>()?
+}
+
+priv fn runtime_ready() -> bool needs { sql.Db } fails { sql.Error } {
+    if runtime_version()? != WEB_VERSION { return false }
+    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash WHERE 1=0".scalar<i64>()?
+    content_ready()? && debug_ready()?
+}
+
+priv fn install_runtime() needs { sql.Db } fails { sql.Error } {
+    let installed = runtime_version()?
+    if installed > WEB_VERSION { fail sql.Error.Usage }
+    migrate()?
+    web_schema()?
+    if installed < WEB_VERSION {
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                let version = WEB_VERSION
+                if sql"INSERT INTO rain_runtime(version) VALUES($version) ON CONFLICT DO NOTHING".exec()? == 1 {
+                    web_backfill()?
+                }
+            }
+        })?
+    }
+    if !runtime_ready()? { fail sql.Error.Usage }
+}
+
+priv fn runtime_report() -> str needs { sql.Db } fails { sql.Error } {
+    let installed = runtime_version()?
+    let required = WEB_VERSION
+    let pending = installed < required
+    let healthy = runtime_ready() ?? false
+    "{\"installed\":$installed,\"required\":$required,\"pending\":$pending,\"ready\":$healthy,\"backfill\":\"web_backfill\"}"
+}
+
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
-    infrastructure("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
+    access_schema()?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     activity_schema()?
     content_schema()?
@@ -76,6 +211,80 @@ pub struct Activity {
     pub first_id: i64,
     pub latest_id: i64,
     pub preference: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct TopicCounts { topic: i64, unread: i64, alerts: i64, first_id: i64, latest_id: i64 }
+
+@derive(sql.Row)
+priv struct TopicPreference { topic: i64, preference: str }
+
+/// Two statements per 400 authorized topics. Aggregate counts in the database.
+pub fn preload_activity(account: i64, topics: Vec<i64>) -> Map<i64, Activity> needs { sql.Db } fails { sql.Error } {
+    let result: Map<i64, Activity> = Map.new()
+    let keys: Vec<i64> = []
+    let ordered = topics.clone()
+    ordered.sort()
+    for i in 0..ordered.len() {
+        if keys.is_empty() || keys[keys.len()-1] != ordered[i] { keys.push(ordered[i]) }
+        if keys.len() < 400 && i+1 != topics.len() { continue }
+        let first = keys[0]
+        let last = keys[keys.len()-1]
+        // A range is exact only when sorted distinct IDs have no holes.
+        let scope = if first >= 0 && last-first == keys.len().to_i64()-1 {
+            sql"topic BETWEEN $first AND $last"
+        } else {
+            let ids = sql.list(keys.view_of())
+            sql"topic IN $ids"
+        }
+        let counts = sql"SELECT topic,count(*) AS unread,CAST(sum(alert) AS BIGINT) AS alerts,min(event_id) AS first_id,max(event_id) AS latest_id FROM rain_pending WHERE account_id=$account AND $scope GROUP BY topic".query_as<TopicCounts>()?
+        for row in counts {
+            result.insert(row.topic,Activity {unread:row.unread,alerts:row.alerts,first_id:row.first_id,latest_id:row.latest_id,preference:""})
+        }
+        let prefs = sql"SELECT topic,preference FROM rain_subscriptions WHERE account_id=$account AND $scope AND preference<>''".query_as<TopicPreference>()?
+        for row in prefs {
+            let value = result.remove(row.topic) ?? empty_activity()
+            value.preference = row.preference.clone()
+            result.insert(row.topic,move value)
+        }
+        keys.clear()
+    }
+    result
+}
+
+priv fn empty_activity() -> Activity { Activity {unread:0,alerts:0,first_id:0,latest_id:0,preference:""} }
+
+pub fn loaded_activity(rows: Map<i64, Activity>, topic: i64, fallback: str) -> Activity {
+    let value = rows.get_cloned(topic) ?? empty_activity()
+    if value.preference.is_empty() { value.preference = fallback.clone() }
+    value
+}
+
+/// Deliver a single event to the authorized recipients in this write transaction.
+/// Keep both IN lists bounded even when the whole audience is mentioned.
+pub fn record_activity_batch(accounts: Vec<i64>, topic: i64, event: i64, actor: i64, targets: Set<i64>, fallback: str)
+    needs { sql.Db } fails { sql.Error }
+{
+    if event <= 0 { fail sql.Error.Usage }
+    let recipients: Vec<i64> = []
+    let mentioned: Vec<i64> = []
+    for i in 0..accounts.len() {
+        let account = accounts[i]
+        if account != actor {
+            recipients.push(account)
+            if targets.contains(account) { mentioned.push(account) }
+        }
+        if recipients.is_empty() || (recipients.len() < 400 && i+1 != accounts.len()) { continue }
+        let ids = sql.list(recipients.view_of())
+        let alert = sql"0"
+        if !mentioned.is_empty() {
+            let selected = sql.list(mentioned.view_of())
+            alert = sql"CASE WHEN a.id IN $selected THEN 1 ELSE 0 END"
+        }
+        let _ = sql"INSERT INTO rain_pending(account_id,topic,event_id,alert) SELECT a.id,$topic,$event,CASE coalesce(nullif(s.preference,''),$fallback) WHEN 'everything' THEN 1 WHEN 'mentions' THEN $alert ELSE 0 END FROM rain_accounts a LEFT JOIN rain_subscriptions s ON s.account_id=a.id AND s.topic=$topic WHERE a.id IN $ids AND $event>coalesce(s.through_id,0) ON CONFLICT DO NOTHING".exec()?
+        recipients.clear()
+        mentioned.clear()
+    }
 }
 
 priv fn activity(account: i64, topic: i64, fallback: str) -> Activity needs { sql.Db } fails { sql.Error } {
@@ -181,16 +390,18 @@ priv layer DatabaseSessions: Sessions needs { sql.Db, std.sys.Clock, std.sys.Ran
         let expires = now + 28800
         let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now".exec()?
         let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+        start_access(token,id,now)?
         raw
     }
     fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
         if raw.len() != 64 { return .None }
         let token = fingerprint(raw)
         let now = web_now()
-        sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id WHERE s.token=$token AND s.expires>$now".query_opt<Principal>()?
+        sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id JOIN rain_access t ON t.account_id=a.id AND t.token=s.token WHERE s.token=$token AND s.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=a.id)".query_opt<Principal>()?
     }
     fn revoke(raw: str) fails { sql.Error } {
         let token = fingerprint(raw)
+        revoke_access(token)?
         let _ = sql"DELETE FROM rain_sessions WHERE token=$token".exec()?
     }
 }
@@ -221,22 +432,20 @@ priv fn open_session(key: [u8], raw: str) -> Option<Claims> {
 priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
     fn issue(id: i64) -> str fails { sql.Error } {
         let now = web_now()
-        let _ = sql"DELETE FROM rain_revocations WHERE expires <= $now".exec()?
-        seal_session(key, Claims { id, expires: now + 28800 })?
+        let raw = seal_session(key, Claims { id, expires: now + 28800 })?
+        start_access(fingerprint(raw),id,now)?
+        raw
     }
     fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
         let .Some(c) = open_session(key,raw) else { return .None }
-        if c.expires <= web_now() { return .None }
+        let now = web_now()
+        if c.expires <= now { return .None }
         let token = fingerprint(raw)
         let id = c.id
-        sql"SELECT id,name FROM rain_accounts WHERE id=$id AND NOT EXISTS (SELECT 1 FROM rain_revocations WHERE token=$token)".query_opt<Principal>()?
+        sql"SELECT id,name FROM rain_accounts WHERE id=$id AND EXISTS (SELECT 1 FROM rain_access WHERE token=$token AND account_id=$id AND seen_at>$now-1800 AND expires>$now) AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$id)".query_opt<Principal>()?
     }
     fn revoke(raw: str) fails { sql.Error } {
-        if open_session(key,raw) is .Some(c) {
-            let token = fingerprint(raw)
-            let expires = c.expires
-            let _ = sql"INSERT INTO rain_revocations(token,expires) VALUES($token,$expires) ON CONFLICT DO NOTHING".exec()?
-        }
+        revoke_access(fingerprint(raw))?
     }
 }
 
@@ -284,6 +493,7 @@ priv const BROWSER: str = r####"<script>
     const action=local(button?.getAttribute('formaction')||form.action)
     const data=Object.fromEntries(new FormData(form,button||undefined))
     delete data._csrf
+    if(action.pathname==='/auth/login')delete data.invitation
     const token=await (await request('/auth/csrf')).json()
     const res=await request(action,{method:form.dataset.method||'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':token.token,'X-Rain-Form':'true'},body:JSON.stringify(data)})
     return res.status===204?null:res.json()
@@ -364,8 +574,8 @@ priv const BROWSER: str = r####"<script>
   const initial=document.getElementById('rain-initial')
   async function upload(file,{begin,complete,relay}) {
     if(!file.size||file.size>2097152)throw Error('Choose a non-empty file up to 2 MiB.')
+    const token=(await(await request('/auth/csrf')).json()).token
     const post=async(path,data)=>{
-      const token=(await(await request('/auth/csrf')).json()).token
       const headers={'X-CSRF-Token':token}
       if(data===file){
         headers['X-Rain-Filename']=encodeURIComponent(file.name)
@@ -385,7 +595,6 @@ priv const BROWSER: str = r####"<script>
     if(!file.size||file.size>33554432)throw Error('Choose a non-empty file up to 32 MiB.')
     const post=async(path,body,headers={})=>{
       signal?.throwIfAborted()
-      const token=(await(await request('/auth/csrf',{signal})).json()).token
       return (await request(path,{method:'POST',signal,headers:{'X-CSRF-Token':token,...headers},body})).json()
     }
     const json=(path,data)=>post(path,JSON.stringify(data),{'Content-Type':'application/json'})
@@ -395,6 +604,7 @@ priv const BROWSER: str = r####"<script>
       const block=await file.slice(i,i+size).arrayBuffer()
       hashes+=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',block)),b=>b.toString(16).padStart(2,'0')).join('')
     }
+    const token=(await(await request('/auth/csrf',{signal})).json()).token
     const grant=await json(resume,{filename:file.name,byte_size:file.size,hashes})
     let offset=grant.received
     progress?.(offset,file.size)
@@ -415,6 +625,27 @@ priv const BROWSER: str = r####"<script>
 
 priv fn form_request(req: http.Request) -> bool {
     (req.header("content-type") ?? "").split(";")[0].trim() == "application/x-www-form-urlencoded"
+}
+
+/// Positive keyset cursor. Scope both the anchor and result rows to the authorized collection.
+@derive(Copy, Eq)
+pub enum Window { Latest, Before(i64), After(i64), Around(i64) }
+
+pub fn page_window(req: http.Request) -> Option<Window> {
+    let text = std.text.from_utf8_slice(req.query()) ?? return .None
+    if text.is_empty() { return .Some(.Latest) }
+    let params = http.Form.parse(text)
+    if params.len() != 1 { return .None }
+    let raw = http.Form.get_cloned(params,"cursor") ?? return .None
+    let pair = std.text.split_once(raw,":") ?? return .None
+    let id = std.num.parse_i64(pair.after) ?? return .None
+    if id < 1 || std.text.show(id) != pair.after { return .None }
+    match pair.before {
+        "before" => .Some(.Before(id)),
+        "after" => .Some(.After(id)),
+        "around" => .Some(.Around(id)),
+        _ => .None,
+    }
 }
 
 priv fn form_fields(req: http.Request) -> Vec<(str,str)> {
@@ -485,7 +716,7 @@ priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, 
     let assets = Markup { html: "<span hidden id=\"rain-version\">$VIEW_VERSION</span>" }
     assets.html.push("<span hidden id=\"rain-initial\">${view_escape(metadata)}}</span>")
     assets.html.push(BROWSER)
-    let page = view_layout(title,flash,content,assets)
+    let page = view_layout(content,flash,assets,title)
     private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(page.html)))
 }
 
@@ -504,7 +735,7 @@ priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails 
     id
 }
 
-priv fn authenticate(req: http.Request, register: bool) -> http.Response
+priv fn authenticate(req: http.Request, register: bool, registration: str) -> http.Response
     needs { Sessions, Live, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     let c = if form_request(req) {
@@ -516,12 +747,19 @@ priv fn authenticate(req: http.Request, register: bool) -> http.Response
     fields.length("name",name,1,48)
     fields.length("password",c.password,12,256)
     if !fields.errors.is_empty() { return fields.response() }
+    if !admit_credential(name,web_now())? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let id: i64 = 0
     if register {
+        if registration != "open" && registration != "invite" { return http.Response.error_json(403,"registration","Registration is closed") }
+        let invitation = if form_request(req) { http.Form.get_cloned(form_fields(req),"invitation") ?? "" } else { c.invitation ?? "" }
+        let now = web_now()
         let salt = nonce()?
         let digest = password_hash(c.password, salt)?
         id = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-            provide { sql.InTx(tx.id()) } { signup(name, salt, digest)? }
+            provide { sql.InTx(tx.id()) } {
+                if registration == "invite" && !take_invite(invitation,now)? { return 0i64 }
+                signup(name, salt, digest)?
+            }
         })?
     } else {
         let row = sql"SELECT id,salt,digest FROM rain_accounts WHERE name=$name".query_opt<CredentialRow>()?
@@ -530,8 +768,10 @@ priv fn authenticate(req: http.Request, register: bool) -> http.Response
         if !std.crypto.ct_eq(digest, candidate.digest) || candidate.id <= 0 {
             return http.Response.error_json(401,"credentials","Incorrect name or password")
         }
+        if !active_account(candidate.id)? { return http.Response.error_json(401,"credentials","Incorrect name or password") }
         id = candidate.id
     }
+    if id == 0 { return http.Response.error_json(403,"invitation","A valid invitation is required") }
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
     let raw = Sessions.issue(id)?
@@ -545,7 +785,17 @@ priv fn authenticate(req: http.Request, register: bool) -> http.Response
 pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","Access denied") }
 priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthenticated","Please sign in") }
 
-priv fn web_reply(req: http.Request, token: str) -> http.Response
+priv fn registration_form(mode: str) -> Markup {
+    if mode != "open" && mode != "invite" { return Markup {} }
+    let form = Markup {}
+    if mode == "invite" {
+        form.html.push(r#"<label>Invitation for new accounts<input name="invitation" type="password" autocomplete="off" maxlength="64"></label>"#)
+    }
+    form.html.push(r#"<button formaction="/auth/register" value="register">Create account</button>"#)
+    form
+}
+
+priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
     needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
     if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
@@ -555,8 +805,7 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     if route == 900006 { return csrf_reply(req,token)? }
     if route == 900001 || route == 900002 {
         Trace.mark(.Authentication)
-        if !Live.admit() { Trace.mark(.RateLimited); return http.Response.error_json(429,"rate_limit","Try again next minute") }
-        return authenticate(req, route == 900001)?
+        return authenticate(req, route == 900001,registration)?
     }
     if route == 900003 {
         Sessions.revoke(token)?
@@ -565,12 +814,13 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
         return response.with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
     }
     let actor = Sessions.resolve(token)?
+    if actor.is_some() { touch_access(token)? }
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
     if route == 0 {
         let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
         if token.is_empty() && seed.len() != 64 { seed = nonce()? }
         Trace.mark(.Page)
-        let response = web_page(req,actor,csrf_field(req,seed))?
+        let response = web_page(req,actor,csrf_field(req,seed),registration_form(registration))?
         if token.is_empty() { return response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800") }
         return response
     }
@@ -583,13 +833,14 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     web_action(user,req)?
 }
 
-priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
-    let response = web_reply(req, token) catch {
+priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+    let response = web_reply(req, token,registration) catch {
         sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
         sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
         sql.Error.Constraint => { Trace.mark(.DatabaseError); http.Response.error_json(409,"constraint","Conflicting record") },
         err => { Trace.mark(.DatabaseError); database_error(err) },
     }
+    if response.status == 429 { Trace.mark(.RateLimited) }
     if response.status == 422 { Trace.mark(.Validation) }
     if form_request(req) && response.status >= 400 && response.status < 500 && (req.route_id() == 900001 || req.route_id() == 900002) && response.status != 403 {
         let message = match response.status { 409 => "Name already in use", 422 => "Check your name and password length", 429 => "Try again in a minute", _ => "Incorrect name or password" }
@@ -620,7 +871,6 @@ pub service Live {
     fn publish(topic: i64)
     fn notify(account: i64)
     fn revoke(token: str)
-    fn admit() -> bool
     fn reserve(id: http.ConnId, move watch: Watch) -> bool
     fn attach(move conn: http.DetachedConn)
     fn pump()
@@ -682,17 +932,9 @@ priv fn close_all(move hub: std.sync.Mutex<HubState>) needs { std.sys.Net } {
 }
 
 priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } {
-    let attempts: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    let window: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let state: std.sync.Mutex<HubState> = std.sync.Mutex.new(HubState {})
     defer close_all(move state)
-    fn admit() -> bool {
-        let minute = std.sys.Clock.now() / 60000000000
-        if window.get() != minute { window.set(minute); attempts.set(0) }
-        if attempts.get() >= 30 { return false }
-        attempts.set(attempts.get()+1)
-        true
-    }
+
     fn publish(topic: i64) {
         state.with { s =>
             for p in mut s.peers { if !p.watch.personal && p.watch.topic == topic { p.dirty = true } }
@@ -756,11 +998,11 @@ priv fn observe(start: u64, route: u32, status: u16, request_id: str) needs { st
 }
 
 priv fn probe() -> http.Response needs { sql.Db } {
-    if (ready() ?? false) && (content_ready() ?? false) && (debug_ready() ?? false) { return http.Response.text(200,"ready") }
+    if (ready() ?? false) && (runtime_ready() ?? false) { return http.Response.text(200,"ready") }
     http.Response.text(503,"unavailable")
 }
 
-priv layer RainStream(expected: str, authority: str, production: bool, recording: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
+priv layer RainStream(expected: str, authority: str, production: bool, recording: bool, registration: str): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -781,6 +1023,7 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
         let socket = req.route_id() == 900005
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
+        let queries = -1i64
         let response = if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             Trace.mark(.OriginDenied)
             forbidden()
@@ -799,12 +1042,18 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
             if account > 0 && (watch.personal || watch.topic >= 0) && req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
                 && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
-                if recording { record_request(req,request_id,101,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+                if recording { record_request(req,request_id,queries,101,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
                 observe(start,route,101,request_id)
                 return .UpgradeDetach
             }
             forbidden()
-        } else { guarded(req,token) }
+        } else if recording {
+            provide { sql.QueryBudget(std.u64.MAX) } {
+                let handled = guarded(req,token,registration)
+                queries = sql.QueryBudgetCtrl.used().to_i64()
+                handled
+            }
+        } else { guarded(req,token,registration) }
         if production {
             if response.header("Set-Cookie") is .Some(cookie) {
                 response = response.with_header("Set-Cookie","$cookie; Secure")
@@ -812,7 +1061,7 @@ priv layer RainStream(expected: str, authority: str, production: bool, recording
         }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
         if recording && route != 900007 && route != 900008 {
-            record_request(req,request_id,response.status,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") }
+            record_request(req,request_id,queries,response.status,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") }
         }
         observe(start,route,response.status,request_id)
         http.write_response(mut tx,response.with_header("X-Request-ID",request_id).with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
@@ -856,6 +1105,10 @@ priv fn dev_jobs(now: i64, recording: bool) needs { Storage, sql.Db, std.sys.Std
 }
 
 priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+    if registration_mode(production) == "invalid" {
+        std.sys.Stdio.eprintln("Set RAIN_REGISTRATION to closed, invite or open")
+        fail SessionConfigError.Invalid
+    }
     let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://127.0.0.1:3000" }
     let host = "127.0.0.1:3000"
     if production {
@@ -892,8 +1145,8 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) need
     }
 }
 
-priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, recording: bool) needs { Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
-    provide { LiveHub, RainStream(origin,host,production,recording) } {
+priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    provide { LiveHub, RainStream(origin,host,production,recording,registration_mode(production)) } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,3000)?
         defer std.sys.Net.close_quiet(move listener)
@@ -925,7 +1178,7 @@ priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
-        return guarded(req,session_key(req))
+        return guarded(req,session_key(req),"open")
     }
 }
 
@@ -941,6 +1194,70 @@ priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> 
     let req = http.TestReq.new(method,path).header("Cookie",cookie).header("X-CSRF-Token",csrf_token(cookie_value(cookie,"rain_session"),""))
     if !body.is_empty() { return http.call_req(req.header("Content-Type","application/json").body_text(body)) }
     http.call_req(req)
+}
+
+priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
+    let first = Sessions.issue(1)?
+    let second = Sessions.issue(1)?
+    assert Sessions.resolve(first)?.is_some()
+    manage_access("suspend",1)?
+    assert !active_account(1)?
+    assert Sessions.resolve(first)?.is_none()
+    manage_access("resume",1)?
+    assert active_account(1)?
+    assert Sessions.resolve(second)?.is_none()
+    let third = Sessions.issue(1)?
+    let cutoff = web_now()-1800
+    let _ = sql"UPDATE rain_access SET seen_at=$cutoff".exec()?
+    assert Sessions.resolve(third)?.is_none()
+    let current = Sessions.issue(1)?
+    manage_access("revoke",1)?
+    assert Sessions.resolve(current)?.is_none()
+    let fresh = Sessions.issue(1)?
+    manage_access("reset",0)?
+    assert Sessions.resolve(fresh)?.is_none()
+}
+
+test "session lifecycle is enforced for database and encrypted cookies" {
+    provide { WebTests } {
+        install_runtime()?
+        let _ = signup("Identity","sample","sample")?
+        exercise_access()?
+        let key = std.enc.hex_decode_vec(nonce()?)?
+        provide { CookieSessions(move key) } { exercise_access()? }
+    }
+}
+
+test "invitations expire and a consumed code cannot be reused" {
+    provide { WebTests } {
+        install_runtime()?
+        let raw = nonce()?
+        let token = fingerprint(raw)
+        let _ = sql"INSERT INTO rain_invites(token,expires) VALUES($token,20)".exec()?
+        assert !take_invite(raw,20)?
+        assert take_invite(raw,19)?
+        assert !take_invite(raw,19)?
+        for _ in 0..6 { assert admit_credential("Ada",120)? }
+        assert !admit_credential("Ada",120)?
+        assert admit_credential("Another",120)?
+        assert admit_credential("Ada",180)?
+    }
+}
+
+test "runtime install is repeatable and a missing scheduled worker is visible at idle" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        assert !runtime_ready()?
+        install_runtime()?
+        install_runtime()?
+        assert runtime_version()? == WEB_VERSION
+        assert runtime_ready()?
+        assert coverage(100,["required"])?.missing.contains("required")
+        heartbeat("",100)?
+        assert coverage(100,["required"])?.missing.is_empty()
+        assert coverage(131,["required"])?.missing.contains("required")
+    }
 }
 
 test "policy adapter rejects anonymous access and revokes real sessions" {

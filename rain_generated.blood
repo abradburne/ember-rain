@@ -1,6 +1,8 @@
 // rain 0.0.1 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]},{"op":"create","name":"RoomUpdate","fields":["room_id:Room","message_id:Message"]},{"op":"unique","name":"RoomUpdate","fields":["room_id"]}]
 namespace app
 
+priv const MODEL_COUNT: u64 = 14
+
 priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {
     if sql.Db.dialect() is .Postgres {
         return [

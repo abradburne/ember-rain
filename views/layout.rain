@@ -16,7 +16,16 @@ let selectedRoom=null,editing=null,direct=false
 let me=Rain.page.props.account_id,room=Rain.page.props.room_id,version=0,active=0,last='',stopped=false
 const sockets=new Map()
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
-function warn(error){$('#notice').textContent=error.message}
+function warn(error){
+  const n=$('#notice')
+  n.textContent=error.message
+  if(error.requestId){
+    const copy=el('button','Copy request ID')
+    copy.type='button'
+    copy.onclick=async()=>{try{await navigator.clipboard.writeText(error.requestId);copy.textContent='Copied'}catch{copy.textContent=error.requestId}}
+    n.append(' ',copy)
+  }
+}
 async function api(path,data,method='POST'){
   const csrf=data?(await api('auth/csrf')).token:''
   const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
@@ -28,6 +37,7 @@ async function api(path,data,method='POST'){
 }
 const finder=$('#finder'),query=$('#query'),results=$('#results'),title=$('#resultTitle')
 const uploader=$('#uploader'),fileInput=$('#fileInput')
+let windowRoom=0,windowCursor="",windowChanged=false
 let sequence=0,focusPost=0,pendingFile=null,sending=false
 function closeSearch(){
   sequence++;results.replaceChildren();query.value='';finder.hidePopover()
@@ -57,7 +67,7 @@ async function search(phrase){
       const b=el('button','')
       b.dataset.room=row.room_id
       b.append(el('small',names.get(row.room_id)+' · '+row.author+' · '+new Date(row.sent_at).toLocaleDateString()),el('p',row.body))
-      b.onclick=()=>{closeSearch();focusPost=row.id;if(room===row.room_id)refresh().catch(warn);else select(row.room_id)}
+      b.onclick=()=>{closeSearch();focusPost=row.id;windowRoom=row.room_id;windowCursor='around:'+row.id;windowChanged=true;if(room===row.room_id)refresh().catch(warn);else select(row.room_id)}
       results.append(b)
       if(row.byte_size){
         const a=el('a','Download · '+row.byte_size+' bytes')
@@ -138,24 +148,46 @@ feed.addEventListener('error',async e=>{
   }
 },true)
 $('#find').hidden=$('#attach').hidden=false
-function watch(topic){
-  if(sockets.has(topic)||stopped)return
+// Personal and room invalidations can arrive together. Request one directory snapshot.
+let pulse=0
+function invalidate(){
+  if(stopped||pulse)return
+  pulse=setTimeout(()=>{pulse=0;refresh().catch(warn)},40)
+}
+const reconnecting=new Set()
+function watch(topic,attempt=0){
+  if(sockets.has(topic)||reconnecting.has(topic)||stopped)return
+  if(topic!==0&&topic!=='me'&&topic!==room)return
   const ws=new WebSocket('/live/'+topic)
   sockets.set(topic,ws)
-  ws.onmessage=()=>refresh().catch(warn)
+  let opened=0
+  ws.onopen=()=>{
+    opened=Date.now()
+    if(attempt)invalidate()
+  }
+  ws.onmessage=invalidate
   ws.onclose=()=>{
     if(stopped||sockets.get(topic)!==ws)return
     sockets.delete(topic)
-    if(active===topic){active=0;feed.replaceChildren();box.disabled=true;last=''}
-    setTimeout(async()=>{
-      try{await api('auth/me');if(topic===0||topic==="me")watch(topic);await refresh()}
-      catch(e){if(!stopped){warn(e);setTimeout(()=>watch(topic),4000)}}
-    },1200)
+    if(active&&active===topic){
+      version++;active=0;feed.replaceChildren();box.disabled=true;last=''
+    }
+    if(opened&&Date.now()-opened>=10000)attempt=0
+    const wait=Math.min(12000,800*2**Math.min(attempt,4))*(.75+Math.random()*.5)
+    reconnecting.add(topic)
+    setTimeout(()=>{
+      reconnecting.delete(topic)
+      if(stopped)return
+      watch(topic,attempt+1)
+      // Failed handshakes must still detect logout or loss of membership.
+      if(!opened)invalidate()
+    },wait)
   }
 }
 let displayed=0,reading='',boundary=0
 async function acknowledge(force=false){
   const a=selectedRoom?.activity
+  if(windowCursor)return
   if(!a?.unread||!room||selectedRoom.id!==room||!displayed||a.latest_id>displayed)return
   if(!force&&(document.hidden||!document.hasFocus()||feed.scrollHeight-feed.scrollTop-feed.clientHeight>24||!boundary||a.first_id<boundary))return
   const key=room+'-'+displayed
@@ -181,7 +213,7 @@ document.addEventListener('rain:render',event=>{
   if(page.component!=='Chat'||page.props.account_id!==me){location.reload();return}
   const id=page.props.room_id
   if(id===room){refresh().catch(warn);return}
-  displayed=boundary=0;$('#alerts').open=false
+  version++;displayed=boundary=0;$('#alerts').open=false
   room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   const incoming=new DOMParser().parseFromString(page.html,'text/html')
   feed.replaceChildren(...incoming.querySelector('#feed').childNodes)
@@ -235,11 +267,29 @@ $('dialog form').onsubmit=async e=>{
   }catch(e){$('dialog [role=alert]').textContent=e.message}
   finally{$('#save').disabled=false}
 }
-async function refresh(){
+let flight=null,dirty=false
+function refresh(){
+  if(stopped)return Promise.resolve()
+  clearTimeout(pulse);pulse=0
+  dirty=true
+  if(!flight)flight=drainRefreshes()
+  return flight
+}
+async function drainRefreshes(){
+  try{
+    while(dirty&&!stopped){
+      dirty=false
+      try{await paintRooms()}
+      catch(error){if(!dirty||stopped)throw error}
+    }
+  }finally{flight=null}
+}
+async function paintRooms(retry=true){
   const ticket=++version
   const [users,rooms]=await Promise.all([api('users'),api('rooms')])
   if(ticket!==version)return
-  const person=id=>users.find(x=>x.id===id)?.name||'User '+id
+  const people=new Map(users.map(x=>[x.id,x.name]))
+  const person=id=>people.get(id)||'User '+id
   if(finder.matches(':popover-open')&&Array.from(results.querySelectorAll('[data-room]')).some(b=>!rooms.some(x=>x.id===Number(b.dataset.room))))closeSearch()
   if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
@@ -252,15 +302,17 @@ async function refresh(){
     const old=sockets.get(active);sockets.delete(active);old?.close();active=0
   }
   if(room){active=room;watch(room)}
+  if(windowRoom!==room){windowCursor='';windowRoom=room;focusPost=0;windowChanged=false}
+  const pageQuery=windowCursor?'?cursor='+windowCursor:''
   let members=[]
   const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
   const position=feed.scrollTop
   if(room){
     try{[members]=await Promise.all([
       api('rooms/'+room+'/memberships'),
-      Rain.fragment('/rooms/'+room+'/messages',feed,'replace',()=>ticket===version)
+      Rain.fragment('/rooms/'+room+'/messages'+pageQuery,feed,'replace',()=>ticket===version)
     ])}
-    catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';return refresh()}throw e}
+    catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';if(retry)return paintRooms(false)}throw e}
   }
   if(ticket!==version)return
   selectedRoom=rooms.find(x=>x.id===room)
@@ -282,10 +334,17 @@ async function refresh(){
   document.title=(count?'('+count+') ':'')+(selectedRoom?.name||'Ember')+' · Ember'
   $('#alerts').hidden=!count
   $('#alerts summary').textContent=count+(count===1?' notification':' notifications')
-  if(count)Rain.fragment('/notifications','#alerts div','replace',()=>ticket===version).catch(warn)
-  else $('#alerts div').replaceChildren()
+  const notifications=el('ul','')
+  notifications.id='notifications'
+  for(const x of alerts){
+    const li=el('li',''),b=el('button',''),id=el('span',String(x.id))
+    b.type='button';id.hidden=true
+    b.append(id,el('strong',x.name),' · '+x.activity.alerts+' new')
+    li.append(b);notifications.append(li)
+  }
+  $('#alerts div').replaceChildren(notifications)
   $('#preference').hidden=!joined
-  $('#mark').hidden=!selectedRoom?.activity.unread
+  $('#mark').hidden=!!windowCursor||!selectedRoom?.activity.unread
   if(joined)$('#preference').value=selectedRoom.activity.preference
   $('#rooms').replaceChildren(...rooms.filter(x=>x.visibility!=='direct').map(button))
   $('#directs').replaceChildren(...rooms.filter(x=>x.visibility==='direct').map(button))
@@ -314,12 +373,29 @@ async function refresh(){
     const stamp=article.querySelector('small'),ms=Number(stamp.textContent)
     if(ms){stamp.textContent=new Date(ms).toLocaleString();stamp.hidden=false}
   }
+  function paginate(label,cursor,top){
+    const b=el('button',label)
+    b.type='button';b.className='window-link'
+    b.onclick=()=>{
+      version++;windowRoom=room;windowCursor=cursor;windowChanged=true
+      displayed=boundary=0
+      refresh().catch(warn)
+    }
+    if(top)feed.prepend(b);else feed.append(b)
+  }
+  if(ids.length===100||windowCursor&&boundary)paginate('Older messages','before:'+boundary,true)
+  if(windowCursor){
+    if(displayed)paginate('Newer messages','after:'+displayed,false)
+    paginate('Back to latest','',false)
+    if(!ids.length)feed.querySelector('#empty')?.replaceChildren('No more messages in this direction.')
+  }
   last=String(room)
-  feed.scrollTop=bottom?feed.scrollHeight:position
+  feed.scrollTop=windowChanged?(windowCursor.startsWith('after:')?0:feed.scrollHeight):(bottom?feed.scrollHeight:position)
+  windowChanged=false
   if(focusPost){
     const target=Array.from(ids).find(el=>Number(el.textContent)===focusPost)?.closest('article')
     if(target){target.classList.add('focused');target.scrollIntoView({block:'center'})}
-    else $('#notice').textContent='This match is older than the latest 100 messages.'
+    else $('#notice').textContent='This message is no longer available.'
     focusPost=0
   }
   requestAnimationFrame(()=>acknowledge())
@@ -329,7 +405,7 @@ $('#compose').onsubmit=async e=>{
   e.preventDefault();const body=box.value.trim(),to=room
   if(!body||box.disabled)return
   box.value=''
-  try{await api('messages',{room_id:room,body});$('#notice').textContent='';last='';await refresh()}
+  try{await api('messages',{room_id:room,body});if(room===to){windowCursor='';windowChanged=true}$('#notice').textContent='';last='';await refresh()}
   catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true

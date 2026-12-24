@@ -128,3 +128,27 @@ test "multipart completion rechecks membership and rolls back the cursor with th
         assert storage_report(job_clock())?.expired == 1
     }
 }
+
+test "an old search result opens a bounded authorized message window" {
+    provide { WebTests } {
+        install_runtime()?
+        let user = test_session("Reader")?
+        let other = test_session("Outsider")?
+        assert as_user(user,.Post,"/directs",r#"{"user_ids":[]}"#).status == 200
+        for i in 0..130 {
+            let _ = save_messages(.None,DraftMessage { room_id:1,creator_id:1,body:"Entry $i",sent_at:42 })?
+        }
+        let path = "/rooms/1/messages?cursor=around:12"
+        let page = as_user(user,.Get,path)
+        assert page.status == 200
+        assert page.body_text()?.contains("Entry 11")
+        assert !page.body_text()?.contains("Entry 129")
+        assert as_user(other,.Get,path).status == 403
+        assert as_user(user,.Get,"/rooms/1/messages?cursor=around:0").status == 422
+        assert as_user(user,.Get,"/rooms/1/messages?cursor=before:10&cursor=after:10").status == 422
+        assert message_list(1,1,.Before(12))?.len() == 11
+        assert message_list(1,1,.After(12))?[0].id == 112
+        assert message_list(1,1,.Latest)?.len() == 100
+        assert message_list(1,2,.Latest)?.is_empty()
+    }
+}

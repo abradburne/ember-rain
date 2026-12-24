@@ -29,8 +29,10 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
     headers['X-Rain-Filename'] = encodeURIComponent(file.name)
   } else if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (method !== 'GET') {
-    const token = await send<{ token: string }>('GET', '/auth/csrf')
-    headers['X-CSRF-Token'] = token.token
+    const upload = body instanceof Object ? uploadScopes.get(body) : undefined
+    const token = upload?.csrf ?? (await send<{ token: string }>('GET', '/auth/csrf')).token
+    if (upload) upload.csrf = token
+    headers['X-CSRF-Token'] = token
   }
   const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
     body: part ? body as Blob : file ?? (body === undefined ? undefined : JSON.stringify(body)) })
@@ -43,6 +45,25 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   catch { throw new RainError(result.status, text, requestId) }
   if (!result.ok) throw new RainError(result.status, data, requestId)
   return data as T
+}
+
+export type PageWindow = {direction: 'before' | 'after' | 'around'; id: number}
+function pageQuery(cursor?: PageWindow): string {
+  if (!cursor) return ''
+  if (!['before', 'after', 'around'].includes(cursor.direction)) throw new RangeError('Invalid cursor')
+  return '?cursor=' + cursor.direction + ':' + identifier(cursor.id,1)
+}
+
+// Bind only the payload currently passed to an upload action. The scope never
+// becomes part of the serialized body, and simultaneous uploads remain isolated.
+const uploadScopes = new WeakMap<object, {csrf?: string}>()
+function uploadScope() {
+  const scope = {}
+  return async <B extends object, T>(body: B, action: (payload: B) => Promise<T>): Promise<T> => {
+    uploadScopes.set(body, scope)
+    try { return await action(body) }
+    finally { uploadScopes.delete(body) }
+  }
 }
 
 export type UploadCursor = { token: string; received: number; expires: number }
@@ -64,18 +85,19 @@ export async function multipart<T>(file: File, actions: {
     hashes += Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
   }
   actions.signal?.throwIfAborted()
-  const grant = await actions.resume({filename:file.name, byte_size:file.size, hashes})
+  const scoped = uploadScope()
+  const grant = await scoped({filename:file.name, byte_size:file.size, hashes}, input => actions.resume(input))
   let offset = grant.received
   actions.progress?.(offset, file.size)
   while (offset < file.size) {
     actions.signal?.throwIfAborted()
-    const result = await actions.part(grant.token, offset, file.slice(offset, offset + size))
+    const result = await scoped(file.slice(offset, offset + size), part => actions.part(grant.token, offset, part))
     if (result.token !== grant.token || result.received <= offset || result.received > file.size) throw Error('Unexpected upload offset')
     offset = result.received
     actions.progress?.(offset, file.size)
   }
   actions.signal?.throwIfAborted()
-  return actions.complete({token:grant.token})
+  return scoped({token:grant.token}, input => actions.complete(input))
 }
 
 export async function uploadFile<T>(file: File, actions: {
@@ -86,14 +108,18 @@ export async function uploadFile<T>(file: File, actions: {
   if (!file.size || file.size > 2097152) throw new RangeError('Choose a non-empty file up to 2 MiB')
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
   const checksum = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
-  const grant = await actions.begin({filename:file.name, byte_size:file.size, checksum})
-  if (!grant.url) return actions.relay(file)
+  const scoped = uploadScope()
+  const grant = await scoped({filename:file.name, byte_size:file.size, checksum}, input => actions.begin(input))
+  if (!grant.url) {
+    const payload = new File([file], file.name, {type:file.type, lastModified:file.lastModified})
+    return scoped(payload, input => actions.relay(input))
+  }
   const res = await fetch(grant.url, {
     method:'PUT', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
     headers:{'Content-Type':'application/octet-stream'}, body:file
   })
   if (!res.ok) throw new RainError(res.status, 'Object upload failed')
-  return actions.complete({token:grant.token})
+  return scoped({token:grant.token}, input => actions.complete(input))
 }
 
 export const paths = {
@@ -107,7 +133,7 @@ export const paths = {
   create_rooms: () => '/rooms',
   create_messages: () => '/messages',
   room_memberships: (id: number) => '/rooms/' + identifier(id, 1) + '/memberships',
-  room_messages: (id: number) => '/rooms/' + identifier(id, 1) + '/messages',
+  room_messages: (id: number, cursor?: PageWindow) => '/rooms/' + identifier(id, 1) + '/messages' + pageQuery(cursor),
   reviseRoom: (id: number) => '/rooms/' + identifier(id, 1) + '',
   openDirect: () => '/directs',
   listNotifications: () => '/notifications',
@@ -129,7 +155,7 @@ export const paths = {
 } as const
 
 export const api = {
-  register: (body: { "name": string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.register(), body),
+  register: (body: { "name": string; "invitation"?: string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.register(), body),
   login: (body: { "name": string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.login(), body),
   me: () => send<{ "id": number; "name": string }>('GET', paths.me()),
   logout: () => send<void>('POST', paths.logout()),
@@ -139,7 +165,7 @@ export const api = {
   create_rooms: (body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.create_rooms(), body),
   create_messages: (body: { "room_id": number; "body": string }) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body),
   room_memberships: (id: number) => send<Array<{ "id": number; "user_id": number; "room_id": number }>>('GET', paths.room_memberships(id)),
-  room_messages: (id: number) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('GET', paths.room_messages(id)),
+  room_messages: (id: number, cursor?: PageWindow) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('GET', paths.room_messages(id, cursor)),
   reviseRoom: (id: number, body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('PUT', paths.reviseRoom(id), body),
   openDirect: (body: { "user_ids": Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.openDirect(), body),
   listNotifications: () => send<Array<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>>('GET', paths.listNotifications()),

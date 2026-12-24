@@ -106,6 +106,10 @@
                   "name": {
                     "type": "string"
                   },
+                  "invitation": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
                   "password": {
                     "type": "string"
                   }
@@ -122,6 +126,10 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "invitation": {
+                    "type": "string",
+                    "writeOnly": true
                   },
                   "password": {
                     "type": "string"
@@ -908,6 +916,9 @@
           },
           "403": {
             "description": "Denied by policy or origin"
+          },
+          "422": {
+            "description": "Invalid message cursor"
           }
         },
         "parameters": [
@@ -918,8 +929,18 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "before:ID, after:ID or around:ID within this room. Newest first, up to 100 messages.",
+            "schema": {
+              "type": "string",
+              "pattern": "^(before|after|around):[1-9][0-9]*$"
+            }
           }
-        ]
+        ],
+        "x-rain-window": true
       }
     },
     "/rooms/{id}": {

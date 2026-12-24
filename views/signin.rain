@@ -6,4 +6,4 @@ button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+bu
 </style><main><strong>EMBER</strong><h1>Welcome back</h1>
 <form action="/auth/login" method="post" data-rain-form data-redirect="/">{+csrf}<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
 <label>Password<input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
-<button value="login">Sign in</button><button formaction="/auth/register" value="register">Create account</button><p role="alert"></p></form></main>
+<button value="login">Sign in</button>{+signup}<p role="alert"></p></form></main>

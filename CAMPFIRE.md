@@ -18,7 +18,7 @@ Checked against [basecamp/once-campfire at 2581117](https://github.com/basecamp/
 
 - Campfire has administrator roles, room creation settings, creator self-removal, room deletion and participant deletion of directs. Ember has no administrative role or deletion. The creator stays in a shared room.
 - Ember acknowledges through a displayed message in a focused tab instead of equating a socket connection with reading. It keeps both first and latest unread IDs for directs and shared rooms. Directs sort by the latest processed message on directory fetch. Shared rooms sort by creation. The latest 100 messages are available. Ember uses plain-text mentions, has no invisible involvement level and delivers alerts in-app only.
-- Video transcoding, boosts, bots, moderation, email and push are outstanding. Registration remains open. Production mode requires an external HTTPS proxy and a single web process.
+- Video transcoding, boosts, bots, moderation, email and push are outstanding. Development allows open signup. Production requires an explicit policy and supports single-use invitations. Production mode requires an external HTTPS proxy and a single web process.
 - This comparison covers source and upstream tests. Campfire's Ruby suite was not run.
 
 When updating this baseline, inspect the upstream room models, controller scopes and tests at the new SHA. Extend privacy_tests.blood first. Recheck concurrent open requests for the same DM, access after removal, membership changes in three isolated browsers and mobile rendering. Do not copy app-specific logic into Rain.

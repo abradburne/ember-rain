@@ -11,6 +11,7 @@ nav button.active{background:#504157;color:white}nav button:before{content:'#';c
 aside button,aside select{width:100%;margin-bottom:4px;background:#383142;color:white}
 aside footer{overflow-wrap:anywhere;margin-top:auto;padding-top:24px}section{display:grid;grid-template-rows:auto 1fr auto;min-width:0;min-height:0}
 header{border-bottom:1px solid #e9e1d7;padding:20px 5%;display:flex;justify-content:space-between;align-items:center;gap:12px;overflow-wrap:anywhere}
+.window-link{display:block;margin:6px auto 18px;padding:7px 12px;font-size:13px;background:#ece6de;color:#443c55}
 #feed{overflow:auto;padding:28px 5%}article{display:flex;gap:14px;margin-bottom:22px}article div{min-width:0}
 i{font:700 16px/40px system-ui;flex:0 0 40px;height:40px;text-align:center;background:#f6d3b1;border-radius:14px;color:#65312a}
 p{margin:3px 0;overflow-wrap:anywhere;white-space:pre-wrap}article small{margin-left:12px}
