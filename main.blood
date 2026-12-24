@@ -1,0 +1,71 @@
+namespace app
+
+priv layer RainApp: http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let routes = endpoints()
+        for i in 0..routes.len() {
+            b.add_endpoint(routes[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() == 0 {
+            return http.Response.html(200, http.SafeHtml.raw_trusted(chat_page()))
+        }
+        if req.route_id() == 1 {
+            return http.Response.text(200, contract()).with_content_type("application/json")
+        }
+        dispatch(req) catch {
+            sql.Error.ForeignKeyViolation => http.Response.error_json(409, "foreign_key", "Missing parent or dependent records"),
+            sql.Error.UniqueViolation => http.Response.error_json(409, "unique", "Record already exists"),
+            sql.Error.Constraint => http.Response.error_json(409, "constraint", "Constraint violation"),
+            err => database_error(err),
+        }
+    }
+}
+
+priv fn database_error(_err: sql.Error) -> http.Response {
+    http.Response.error_json(500, "database_error", "Query failed")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let code: u8 = try {
+            provide { sql.sqlite.Open("rain.db", .{}) } {
+                let before = applied_count()?
+                let total = migrations().len()
+                if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
+                    if args[0] == "migrate" { migrate()? }
+                    let current = applied_count()?
+                    std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
+                } else if before != total {
+                    std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
+                    return 1u8
+                } else {
+                    provide { RainApp } {
+                        std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
+                        http.serve(3000) catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
+                                return 1u8
+                            },
+                            conflict => {
+                                std.sys.Stdio.eprintln("Rain • ${std.text.show(conflict)}")
+                                return 1u8
+                            },
+                        }
+                    }
+                }
+                0u8
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(std.text.show(err))}}\n") ?? return 1u8
+                1u8
+            }
+        }
+        code
+    }
+}
