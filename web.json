@@ -9,7 +9,9 @@
       "session": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "rain_session"
+        "name": "rain_session",
+        "x-rain-production-name": "__Host-rain_session",
+        "description": "Use the browser cookie jar. Production uses __Host-rain_session with Secure and Path=/."
       }
     },
     "schemas": {
@@ -111,7 +113,8 @@
                     "writeOnly": true
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   }
                 },
                 "required": [
@@ -132,7 +135,8 @@
                     "writeOnly": true
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   },
                   "_csrf": {
                     "type": "string"
@@ -241,7 +245,8 @@
                     "type": "string"
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   }
                 },
                 "required": [
@@ -258,7 +263,8 @@
                     "type": "string"
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   },
                   "_csrf": {
                     "type": "string"
@@ -350,6 +356,114 @@
             "description": "Required on JSON writes. Native forms send _csrf in the body instead."
           }
         ]
+      }
+    },
+    "/auth/recover": {
+      "post": {
+        "operationId": "recoverPassword",
+        "description": "Signed-out recovery. Operator code is single use and expires in 15 minutes. Send secrets only in the request body. Sign in again after success.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required for JSON requests. Native forms use _csrf."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  },
+                  "_csrf": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Credentials replaced and sessions revoked. Fetch a new CSRF token before signing in."
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "400": {
+            "description": "Malformed input or unexpected query string"
+          },
+          "403": {
+            "description": "Denied by origin, CSRF or recovery policy"
+          },
+          "409": {
+            "description": "Sign out before recovery"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid account name or password length"
+          },
+          "429": {
+            "description": "Try again next minute"
+          }
+        }
       }
     },
     "/auth/me": {

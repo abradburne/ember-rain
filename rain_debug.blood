@@ -3,8 +3,8 @@ namespace app
 // Only closed labels and numeric job references cross the trace boundary.
 @derive(Copy, std.Show)
 pub enum Step {
-    OriginDenied, Unmatched, Upgrade, CsrfSkipped, CsrfDenied, CsrfPassed, MiddlewareDenied,
-    Authentication, RateLimited, Page, Anonymous, SignedIn, PolicyDenied, PolicyPassed,
+    OriginDenied, AmbiguousHeaders, Unmatched, Upgrade, CsrfSkipped, CsrfDenied, CsrfPassed, MiddlewareDenied,
+    Authentication, RateLimited, FlashSkipped, Page, Anonymous, SignedIn, PolicyDenied, PolicyPassed,
     Handler, DatabaseError, Validation, Transaction, Committed, MembershipDenied,
     UploadStart, PartAccepted, PartRejected, UploadVerified, UploadRejected, Attachment,
 }
@@ -195,8 +195,22 @@ priv fn watch_events(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Stdio, std.sy
 @derive(sql.Row,std.Json)
 priv struct LinkedJob { id: i64, queue: str, worker: str, state: str, attempt: i64, max_attempts: i64, run_at: i64 }
 
+priv fn recovery_event(row: Event) -> bool {
+    row.route == 900009 || row.pattern == "/auth/recover"
+}
+
+priv fn replay_block(row: Event) -> str {
+    if recovery_event(row) { return "Password recovery is excluded from replay and test export" }
+    if row.stages.contains("AmbiguousHeaders") { return "Duplicate security headers are excluded from synthetic replay" }
+    if row.pattern.is_empty() || row.route == 900005 || row.route == 900007 || row.route == 900008 || row.stages.contains("OriginDenied") {
+        return "Replay supports matched application routes after origin checks"
+    }
+    ""
+}
+
 priv fn hint(row: Event) -> str {
     let s = row.stages.clone()
+    if s.contains("AmbiguousHeaders") { return "Check the client and proxy for duplicate security headers. Keep credential values private" }
     if s.contains("OriginDenied") { return "rain_web.blood RainStream: check Host and Origin against RAIN_ORIGIN" }
     if s.contains("CsrfDenied") { return "rain_web.blood csrf_valid: fetch /auth/csrf with the same session before writing" }
     if s.contains("MiddlewareDenied") { return "web_app.blood web_before: check request media type and middleware" }
@@ -206,6 +220,12 @@ priv fn hint(row: Event) -> str {
     if s.contains("PolicyDenied") { return "web_app.blood web_allowed: check resource access and current membership" }
     if s.contains("MembershipDenied") { return "web_app.blood web_action: verify current membership" }
     if s.contains("PartRejected") || s.contains("UploadRejected") { return "Check the confirmed offset and expiry with rain storage explain" }
+    if s.contains("FlashSkipped") { return "Credential action succeeded. Check rain_flash separately and do not retry the write" }
+    if recovery_event(row) {
+        if row.status == 429 { return "Wait for the next credential rate window" }
+        if row.status >= 400 { return "Check sign-out, account name and code expiry privately. Never log the code or password" }
+        return "Recovery completed. Fetch a fresh CSRF token and sign in again"
+    }
     if row.status == 422 { return "Check web.json and models.blood validation" }
     if row.status == 202 { return "Check the images queue with rain jobs health images" }
     if row.status >= 400 { return "Inspect the last stage and web_app.blood" }
@@ -224,7 +244,9 @@ priv fn explain(row: Event) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Er
     let operation = operation_name(row)
     let source = request_source(row)
     let next = hint(row)
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"sql\":{\"provider\":\"$provider\",\"statements\":$queries},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    let blocked = replay_block(row)
+    let replayable = blocked.is_empty()
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"sql\":{\"provider\":\"$provider\",\"statements\":$queries},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"replayable\":$replayable,\"replay_block\":${std.json.encode(blocked)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     0u8
 }
 
@@ -358,9 +380,8 @@ priv fn find_trace(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error 
 }
 
 priv fn replay_result(row: Event, emit_test: bool, output: str) -> u8 needs { std.sys.Fs, http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
-    if row.pattern.is_empty() || row.route == 900005 || row.route == 900007 || row.route == 900008 || row.stages.contains("OriginDenied") {
-        return debug_error("Replay supports matched application routes after origin checks")
-    }
+    let blocked = replay_block(row)
+    if !blocked.is_empty() { return debug_error(blocked) }
     let input = replay_case(row)
     if emit_test { return emit_replay(input,output) }
     let result = replay_request(input) ?? return debug_error("Synthetic fixture failed. Check debug.blood")
@@ -379,10 +400,12 @@ priv fn operation_name(row: Event) -> str {
 
 priv fn request_source(row: Event) -> str {
     let s = row.stages.clone()
+    if s.contains("AmbiguousHeaders") { return "rain_web.blood ambiguous_request" }
     if s.contains("OriginDenied") || s.contains("Upgrade") { return "rain_web.blood RainStream" }
     if s.contains("Unmatched") { return "web.json" }
     if s.contains("CsrfDenied") { return "rain_web.blood csrf_valid" }
     if s.contains("MiddlewareDenied") { return "web_app.blood web_before" }
+    if recovery_event(row) { return "rain_web.blood recover_account" }
     if s.contains("Authentication") { return "rain_web.blood authenticate" }
     if s.contains("PolicyDenied") { return "web_app.blood web_allowed" }
     if s.contains("Page") { return "web_app.blood web_page" }
@@ -432,6 +455,23 @@ test "standalone attempts persist without a request link" {
         record_attempt(RunReport { id:9,attempt:1,completed:true,at:12,duration_us:45 })?
         assert sql"SELECT count(*) FROM rain_events WHERE job_id=9 AND attempt=1 AND request_id=''".scalar<i64>()? == 1
     }
+}
+
+test "recovery diagnostics identify the handler and deny replay by route or pattern" {
+    let row = Event { seq:1, at:1, event:"http.request", request_id:"sample", method:"POST", pattern:"/auth/recover", route:900009, status:204, duration_us:1, stages:"Authentication", job_id:0, attempt:0 }
+    assert request_source(row) == "rain_web.blood recover_account"
+    assert hint(row).contains("sign in again")
+    assert !replay_block(row).is_empty()
+    row.route = 1
+    assert !replay_block(row).is_empty()
+    row.pattern = "/example"
+    assert replay_block(row).is_empty()
+    row.route = 900009
+    assert !replay_block(row).is_empty()
+    row.stages = "CsrfDenied"
+    assert request_source(row) == "rain_web.blood csrf_valid"
+    row.stages = "AmbiguousHeaders"
+    assert request_source(row) == "rain_web.blood ambiguous_request"
 }
 
 test "trace links are bounded, unique and local to a request" {

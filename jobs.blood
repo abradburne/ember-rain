@@ -36,6 +36,7 @@ priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
         let _ = sql"DELETE FROM rain_flash WHERE expires<=$now".exec()?
         let _ = sql"DELETE FROM rain_sessions WHERE expires<=$now".exec()?
         let _ = sql"DELETE FROM rain_access WHERE expires<=$now".exec()?
+        let _ = sql"DELETE FROM rain_recoveries WHERE expires<=$now".exec()?
         return
     }
     fail sql.Error.Usage

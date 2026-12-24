@@ -1,26 +1,32 @@
 ---
 name: rain
-description: Develop and test Ember's private rooms, direct messaging, policies and Rain templates.
+description: Develop Ember’s Rain routes, room policies, live updates, views, uploads, workers and release checks.
 ---
 
-# Ember agent guide
+# Locate the change
 
-Read README.md and CAMPFIRE.md before changing the app. Use Blood for server code and compile views with the Rain CLI. Keep the framework in its own repository.
+- Start with `rain context`. Use `rain context model Message` for fields and preload helpers, `rain context route create_messages` for the actual client signature and session requirements. Use `rain inspect` and `rain routes` only for complete inventories.
+- Review `rain runtime --check` for generated drift. Compare `rain entrypoint --source` with main.blood and review web_backfill. Check `rain status` for runtime.pending even when model pending is zero. Back up before `rain migrate`.
+- Resolve a failed check by code and next. On test failure run rerun_argv as a literal argument array. Use `rain test --json -k TEXT` for full details. Protect raw diagnostics. Scoped verification covers only the supplied paths.
 
-- Discover schema with `rain inspect`, public endpoints with `rain routes`, and pending versions with `rain status`. Run `rain migrate` before serving. Keep rain.db and its sidecars out of Git.
-- Edit views/chat.rain and views/signin.rain. Bind user text via {@name} or textContent. Run `rain views` and commit rain_views.blood. Avoid manually editing generated files.
-- web_app.blood owns authorization. Keep web.json in sync. Use session-derived identities, server timestamps and membership checks on both reads and writes. Topic 0 carries public directory invalidations. /live/me is bound to the signed-in user. Positive topics require membership. Never change a direct audience.
-- Run `rain views --check`, `rain test --json`, `blood check` and `blood lint privacy_tests.blood main.blood web_app.blood chat.blood rain_web.blood rain_views.blood rain_generated.blood`. Raw model lifecycle tests bypass the live policy. Use WebTests for authenticated HTTP checks. Verify private invitations, outsider denial, removal, reverse-order DM reuse and live messages using three isolated browser sessions.
-- Use disposable accounts on http://127.0.0.1:3000 only. Do not commit credentials or server logs.
-- Keep notification preferences and read state scoped to the session and membership. Test read-through ordering, mute, revocation and escaped HTML alongside JSON. Run rain migrate even when only web runtime tables changed.
-- Use typed_route in policy and handlers. Define new custom operations with x-rain-route in web.json. Commit rain_client.ts and rain_views.blood. Run rain client --check. Use the generated api or fetch /auth/csrf with the same cookies and pass X-CSRF-Token for writes. Never log secrets.
-- Check the JSON signatures from rain views --check. Compose compiled {+slots} and escaped {@text}. The persistent controller is in views/layout.rain. Verify /chat/{id} in document, HX-Request and X-Inertia modes. Exercise native forms with JavaScript off and a hidden _csrf. Keep the HTML Referrer-Policy same-origin for Origin validation.
-- Use rain dev for inline jobs or rain serve and rain jobs run chat to step through work. Read rain jobs schedules, status and list before replay. Check both chat and maintenance with jobs health in production. See README.md for deployment.
-- Edit models.blood and jobs.blood. Keep message, unread state and enqueue in one transaction. Pass IDs only and check out-of-order execution. Run data_tests.blood through rain test --json. Verify rain models --source and rain jobs --source against generated files.
-- SQLite is default. Check rain inspect for checkpoint_pages. Compare BENCH_CHECKPOINT_PAGES with the default using node bench/http.mjs on disposable databases. Check p99 and free disk space. Use only RAIN_DATABASE_URL for PostgreSQL. Never log it. Compare rain plan --postgres and rain status before migrating a disposable database. Test with competing workers. Check rain ready, rain metrics, rain deploy --check and rain release. Verify /_rain/ready and correlate X-Request-ID with structured request events.
-- Check rain content and compare rain content --source to rain_content.blood. Keep bytes, index, unread state and job in the same message transaction. Recheck membership on downloads and scope search in SQL. Run content_tests.blood. Test removal, rollback, operator words, binary round trips and migration backfill.
-- Discover storage limits via `rain content` and counts via `rain storage`. Edit storage.blood for provider bindings. Compare `rain storage --source` with rain_storage.blood. Test relay and direct upload, replay, membership removal and cached images. Use disposable buckets for prune tests and keep signed URLs and tokens out of logs.
-- Inspect `rain storage explain` for interrupted uploads and `rain storage explain SPACE ID` for preview state. Check `rain jobs health images`. Test resume after a lost acknowledgement, removal, expiry and rollback. Verify 202 before worker execution and cached responses after. Treat X-Rain-Upload as a secret.
-- Start with rain doctor, rain watch --once --errors and rain explain ID. Inspect linked chat and image jobs. Run rain replay ID and check both status and stages. Use rain replay ID --test to export a regression case. Edit debug.blood for synthetic fixtures and compare rain debug --source with rain_debug.blood. Never include real message text or credentials.
-- Inspect rain status for runtime.pending even when model pending is zero. Compare rain entrypoint --source with main.blood and review web_backfill before migration. Test registration policy, expiry, suspension and socket invalidation with disposable accounts. Never print invitation secrets in diagnostics.
-- Check rain runtime --check and review entrypoint drift. Record live_change(topics,accounts) inside the database transaction. Test two listeners on separate RAIN_PORT values with the same database, including denied subscriptions and membership removal. Check rain storage verify on an isolated restore.
+# Chat and access
+
+web.json declares public operations. Set x-rain-route on custom handlers. In web_app.blood use typed_route, web_allowed and server-controlled fields. Check authorization before reads, inside write transactions and after slow storage work. Never change a direct audience. Topic 0 is the public directory, /live/me follows the session and positive topics require membership.
+
+Commit message, attachment, search index, unread state, job and live_change together. Keep read state and preferences scoped to the member. Test read-through ordering, mute, revocation and DM reuse. Exercise invitations, removal and denied subscriptions with WebTests and three isolated browser sessions. Raw model tests bypass policy. Use two RAIN_PORT values on one test database for cross-process updates.
+
+Test session expiry, suspension and revocation. Reserve `rain access recover ID` for an operator after private identity verification. The single-use code expires in 15 minutes. Keep codes and invitations out of arguments, URLs, logs and transcripts.
+
+# Views and clients
+
+Edit views/*.rain and the persistent controller in views/layout.rain. Bind text via {@name} or textContent and compose compiled Markup with {+slots}. Run `rain views` after editing views or web.json. Commit rain_views.blood and rain_client.ts. Compare `rain client --compare BASELINE.json` and check view signatures with `rain views --check`. Use the generated API or fetch /auth/csrf with the same cookies and send X-CSRF-Token. Verify /chat/{id} as a document, HX-Request and X-Inertia. Check forms with JavaScript disabled, _csrf and same-origin Referrer-Policy.
+
+# Jobs, files and diagnostics
+
+Use `rain dev` locally or `rain serve` with separate workers. Edit models.blood and jobs.blood. Pass only IDs. Test competing workers and out-of-order completion. Use `rain content` for limits, storage.blood for adapters and `rain storage explain messages ID` for variants. Test binary round trips, resume after lost acknowledgement, rollback, expiry, member removal and cached variants. Scope search before limiting results. Keep grant URLs and upload headers private.
+
+Use `rain doctor`, `rain watch --once --errors`, `rain explain ID` and `rain replay ID --test`. Edit debug.blood for synthetic fixtures. Test with disposable databases and buckets.
+
+# Release
+
+Run blood lint on edited Blood files. SQLite is default. Compare BENCH_CHECKPOINT_PAGES using node bench/http.mjs and measure p99 and disk space. For PostgreSQL set only RAIN_DATABASE_URL and review `rain plan --postgres`. Verify deployment templates, `rain release`, probes, metrics, queue health and isolated restore via `rain storage verify`. See README.md and BENCHMARKS.md.

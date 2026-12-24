@@ -620,6 +620,7 @@ priv fn view_signin(v_csrf: Markup, v_signup: Markup) -> Markup {
 main{width:min(100%,380px)}strong{color:#ffb280;letter-spacing:.1em}h1{font-size:38px;letter-spacing:-.05em;margin:12px 0 24px}label{display:block;margin:1em 0}
 input,button{font:inherit;border:0;border-radius:10px;padding:13px 16px;width:100%;margin-top:6px}input{background:#ffffff12;color:white;border:1px solid #ffffff20}
 button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+button{background:none;color:#fff}p{color:#ffbea5;min-height:24px}
+summary{cursor:pointer;padding:.6em 0}details:not([open]) .back,details[open] .recover,main:has(details[open])>form{display:none}small{display:block;line-height:1.5}
 </style><main><strong>EMBER</strong><h1>Welcome back</h1>
 <form action="/auth/login" method="post" data-rain-form data-redirect="/">"#####)
     html.push(v_csrf.html)
@@ -627,7 +628,16 @@ button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+bu
 <label>Password<input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
 <button value="login">Sign in</button>"#####)
     html.push(v_signup.html)
-    html.push(r#####"<p role="alert"></p></form></main>"#####)
+    html.push(r#####"<p role="alert"></p></form>
+<details><summary><span class="recover">Use a recovery code</span><span class="back">Back to sign in</span></summary>
+<small>Ask an operator for a private code. It expires in 15 minutes. Resetting your password signs you out on every device.</small>
+<form action="/auth/recover" method="post" data-rain-form data-redirect="/">"#####)
+    html.push(v_csrf.html)
+    html.push(r#####"
+<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
+<label>Recovery code<input type="password" name="code" autocomplete="one-time-code" minlength="64" maxlength="64" required></label>
+<label>New password<input type="password" name="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12" required></label>
+<button>Reset password</button><p role="alert"></p></form></details></main>"#####)
     Markup { html }
 }
 
@@ -636,6 +646,7 @@ button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+bu
 priv enum WebRoute {
     Op_register,
     Op_login,
+    Op_recoverPassword,
     Op_me,
     Op_logout,
     Op_list_users,
@@ -671,6 +682,9 @@ priv fn typed_route(req: http.Request) -> Option<WebRoute> {
     }
     if req.method() == .Post && path == "/auth/login" {
         return .Some(.Op_login)
+    }
+    if req.method() == .Post && path == "/auth/recover" {
+        return .Some(.Op_recoverPassword)
     }
     if req.method() == .Get && path == "/auth/me" {
         return .Some(.Op_me)
@@ -782,21 +796,21 @@ priv fn typed_route(req: http.Request) -> Option<WebRoute> {
 }
 
 priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add_endpoint(http.get_route("/notifications").with_max_body(65536),1000014)?
-    b.add_endpoint(http.put_route("/rooms/{id}/read").with_max_body(65536),1000015)?
-    b.add_endpoint(http.put_route("/rooms/{id}/involvement").with_max_body(65536),1000016)?
-    b.add_endpoint(http.get_route("/chat/{id}").with_max_body(65536),1000018)?
-    b.add_endpoint(http.post_route("/rooms/{id}/attachments").with_max_body(UPLOAD_LIMIT),1000019)?
-    b.add_endpoint(http.get_route("/attachments/{id}").with_max_body(65536),1000020)?
-    b.add_endpoint(http.post_route("/searches").with_max_body(65536),1000021)?
-    b.add_endpoint(http.get_route("/searches").with_max_body(65536),1000022)?
-    b.add_endpoint(http.delete_route("/searches").with_max_body(65536),1000023)?
-    b.add_endpoint(http.post_route("/rooms/{id}/uploads").with_max_body(65536),1000024)?
-    b.add_endpoint(http.post_route("/rooms/{id}/uploads/complete").with_max_body(65536),1000025)?
-    b.add_endpoint(http.get_route("/attachments/{id}/thumbnail").with_max_body(65536),1000026)?
-    b.add_endpoint(http.get_route("/attachments/{id}/preview").with_max_body(65536),1000027)?
-    b.add_endpoint(http.post_route("/rooms/{id}/uploads/resume").with_max_body(65536),1000028)?
-    b.add_endpoint(http.post_route("/rooms/{id}/uploads/part").with_max_body(PART_BYTES),1000029)?
+    b.add_endpoint(http.get_route("/notifications").with_max_body(65536),1000015)?
+    b.add_endpoint(http.put_route("/rooms/{id}/read").with_max_body(65536),1000016)?
+    b.add_endpoint(http.put_route("/rooms/{id}/involvement").with_max_body(65536),1000017)?
+    b.add_endpoint(http.get_route("/chat/{id}").with_max_body(65536),1000019)?
+    b.add_endpoint(http.post_route("/rooms/{id}/attachments").with_max_body(UPLOAD_LIMIT),1000020)?
+    b.add_endpoint(http.get_route("/attachments/{id}").with_max_body(65536),1000021)?
+    b.add_endpoint(http.post_route("/searches").with_max_body(65536),1000022)?
+    b.add_endpoint(http.get_route("/searches").with_max_body(65536),1000023)?
+    b.add_endpoint(http.delete_route("/searches").with_max_body(65536),1000024)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads").with_max_body(65536),1000025)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/complete").with_max_body(65536),1000026)?
+    b.add_endpoint(http.get_route("/attachments/{id}/thumbnail").with_max_body(65536),1000027)?
+    b.add_endpoint(http.get_route("/attachments/{id}/preview").with_max_body(65536),1000028)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/resume").with_max_body(65536),1000029)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/part").with_max_body(PART_BYTES),1000030)?
 }
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
@@ -809,7 +823,9 @@ priv fn web_contract() -> str { r#####"{
       "session": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "rain_session"
+        "name": "rain_session",
+        "x-rain-production-name": "__Host-rain_session",
+        "description": "Use the browser cookie jar. Production uses __Host-rain_session with Secure and Path=/."
       }
     },
     "schemas": {
@@ -911,7 +927,8 @@ priv fn web_contract() -> str { r#####"{
                     "writeOnly": true
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   }
                 },
                 "required": [
@@ -932,7 +949,8 @@ priv fn web_contract() -> str { r#####"{
                     "writeOnly": true
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   },
                   "_csrf": {
                     "type": "string"
@@ -1041,7 +1059,8 @@ priv fn web_contract() -> str { r#####"{
                     "type": "string"
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   }
                 },
                 "required": [
@@ -1058,7 +1077,8 @@ priv fn web_contract() -> str { r#####"{
                     "type": "string"
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "writeOnly": true
                   },
                   "_csrf": {
                     "type": "string"
@@ -1150,6 +1170,114 @@ priv fn web_contract() -> str { r#####"{
             "description": "Required on JSON writes. Native forms send _csrf in the body instead."
           }
         ]
+      }
+    },
+    "/auth/recover": {
+      "post": {
+        "operationId": "recoverPassword",
+        "description": "Signed-out recovery. Operator code is single use and expires in 15 minutes. Send secrets only in the request body. Sign in again after success.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required for JSON requests. Native forms use _csrf."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  },
+                  "_csrf": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Credentials replaced and sessions revoked. Fetch a new CSRF token before signing in."
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "400": {
+            "description": "Malformed input or unexpected query string"
+          },
+          "403": {
+            "description": "Denied by origin, CSRF or recovery policy"
+          },
+          "409": {
+            "description": "Sign out before recovery"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid account name or password length"
+          },
+          "429": {
+            "description": "Try again next minute"
+          }
+        }
       }
     },
     "/auth/me": {
@@ -3019,4 +3147,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "729a18e96395c7e931e2ea97fdb3cc8cd073d911138d7ee3979a3408fee381b5"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-psVhAY8NmcKJKftXWfEBQYyr0ktOt542RpZJNwQ7FSY=' 'sha256-i8dITR/D/IZ53LxhlWMzKJ0+DtUIfe+3ShLwXBe0RAs='; script-src-attr 'none'"
+
+priv const VIEW_VERSION: str = "ccc0c79ec7bfef0cc9b2caeffdb7c505eedb20db9c3629dcb8a54350d06dee7c"

@@ -31,7 +31,17 @@ These are server-enforced access controls. Messages are stored as plaintext in t
 
 ## Agent workflow
 
-Use `rain routes` for the public API and `rain inspect` for internal models. Use `rain plan` for migration SQL. Update web.json when editing web_app.blood. Run `rain views` after template or contract changes.
+The public message API and its internal model have different fields. Inspect them separately from this directory.
+
+```sh
+rain context find message
+rain context route create_messages
+rain context model Message
+rain verify --plan web_app.blood
+rain test --brief -k membership
+```
+
+The client submits room_id and body. The server derives the author and timestamp. For the complete inventory use `rain inspect` and `rain routes`. Edit web.json alongside web_app.blood and run `rain views` after template or public contract changes. Run `rain verify` in a trusted checkout before handoff. A brief test failure can include rerun_argv. Pass the array directly to a process API and keep full test output private. See [Rain's agent guide](https://github.com/abradburne/rain/blob/main/AGENT_WORKFLOWS.md).
 
 - POST /rooms with `{"name":"Design","visibility":"closed","user_ids":[2]}`. PUT /rooms/{id} replaces the name, visibility and selected audience. The signed-in creator stays included.
 - POST /directs with `{"user_ids":[2,3]}`. The server adds the current user and deduplicates ids.
@@ -53,9 +63,19 @@ The sidebar counts unread messages. Orange badges, the notification list and the
 
 ## Web clients and sessions
 
-Run `rain migrate` to install runtime tables, including active session fingerprints. Upgrading signs everyone out. Sessions expire after 30 minutes idle or eight hours total. The default SQLite session provider needs no secret. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and active fingerprint in the configured database. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
+Back up the database and drain old listeners before `rain migrate`. Check `rain status` for runtime 3 with ready true. The upgrade from 2 adds recovery fingerprints and preserves accounts. Production now uses `__Host-rain_session` and `__Host-rain_csrf` behind HTTPS, so users sign in again. Changing the cookie name alone does not revoke old sessions. Run `rain access reset --all` while offline to invalidate all sessions, invitations and recovery codes if required. Sessions expire after 30 minutes idle or eight hours total. The default database session provider needs no application encryption key. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and active fingerprint in the configured database. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
 
-Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in and logout. Use the same cookies throughout and refresh the token after authentication changes. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
+### Recover access
+
+An operator verifies the person’s identity and account ID, then runs `rain access recover ID` privately against the correct database. Keep the JSON and its secret recovery code out of agent prompts, logs and URLs. Deliver the code privately. Reissuing a code replaces the previous one. Use `rain access revoke ID` to cancel it and terminate all sessions.
+
+While signed out, select **Use a recovery code**. Submit the account name, code and a new password within 15 minutes. Rain consumes the code once, revokes all sessions and requires a new login. Room memberships, messages and attachments stay with the same account. The [operator guide](https://github.com/abradburne/rain/blob/main/OPERATIONS.md#recover-an-account) covers private delivery and the API.
+
+### Browser clients
+
+Rain adds a Content-Security-Policy to HTML responses. It allows same-origin scripts and hashes compiled from static template scripts and the Rain browser helper. Regenerate after changing views/layout.rain. Use event listeners instead of inline HTML handlers.
+
+Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in, recovery and logout. Use the same cookies throughout and refresh the token after authentication changes. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
 
 ## Rendering
 

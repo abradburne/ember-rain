@@ -3,7 +3,15 @@
 main{width:min(100%,380px)}strong{color:#ffb280;letter-spacing:.1em}h1{font-size:38px;letter-spacing:-.05em;margin:12px 0 24px}label{display:block;margin:1em 0}
 input,button{font:inherit;border:0;border-radius:10px;padding:13px 16px;width:100%;margin-top:6px}input{background:#ffffff12;color:white;border:1px solid #ffffff20}
 button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+button{background:none;color:#fff}p{color:#ffbea5;min-height:24px}
+summary{cursor:pointer;padding:.6em 0}details:not([open]) .back,details[open] .recover,main:has(details[open])>form{display:none}small{display:block;line-height:1.5}
 </style><main><strong>EMBER</strong><h1>Welcome back</h1>
 <form action="/auth/login" method="post" data-rain-form data-redirect="/">{+csrf}<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
 <label>Password<input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
-<button value="login">Sign in</button>{+signup}<p role="alert"></p></form></main>
+<button value="login">Sign in</button>{+signup}<p role="alert"></p></form>
+<details><summary><span class="recover">Use a recovery code</span><span class="back">Back to sign in</span></summary>
+<small>Ask an operator for a private code. It expires in 15 minutes. Resetting your password signs you out on every device.</small>
+<form action="/auth/recover" method="post" data-rain-form data-redirect="/">{+csrf}
+<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
+<label>Recovery code<input type="password" name="code" autocomplete="one-time-code" minlength="64" maxlength="64" required></label>
+<label>New password<input type="password" name="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12" required></label>
+<button>Reset password</button><p role="alert"></p></form></details></main>

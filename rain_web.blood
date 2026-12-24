@@ -61,6 +61,7 @@ priv fn registration_mode(production: bool) -> str needs { std.sys.Env } {
 }
 
 priv fn access_schema() needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_recoveries(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE,token TEXT NOT NULL UNIQUE,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_recovery_expiry ON rain_recoveries(expires)")?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_suspended(account_id INTEGER PRIMARY KEY REFERENCES rain_accounts(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS rain_access(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,seen_at INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_access_account ON rain_access(account_id); CREATE INDEX IF NOT EXISTS rain_access_expiry ON rain_access(expires); CREATE TABLE IF NOT EXISTS rain_invites(token TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_attempts(subject TEXT PRIMARY KEY, minute INTEGER NOT NULL, hits INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_runtime(version INTEGER PRIMARY KEY)")?
 }
 
@@ -68,11 +69,32 @@ priv fn active_account(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM rain_accounts WHERE id=$id AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$id)".scalar<i64>()? == 1
 }
 
-// Only an authenticated HTTP request refreshes the idle clock. Socket polling never does.
-priv fn start_access(token: str, id: i64, now: i64) needs { sql.Db } fails { sql.Error } {
-    let expires = now+28800
-    let _ = sql"DELETE FROM rain_access WHERE expires <= $now".exec()?
-    let _ = sql"INSERT INTO rain_access(token,account_id,seen_at,expires) VALUES($token,$id,$now,$expires)".exec()?
+// SQLite already holds its write lock. PostgreSQL serializes account changes
+// and session publication on the same account row, including password recovery.
+priv fn lock_identity(id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        return sql"SELECT salt FROM rain_accounts WHERE id=$id FOR UPDATE".scalar_opt<str>()?
+    }
+    sql"SELECT salt FROM rain_accounts WHERE id=$id".scalar_opt<str>()?
+}
+
+// The salt changes on every password reset. Never publish a session from a
+// password check that completed against an older credential.
+priv fn start_access(token: str, id: i64, verified_salt: str, now: i64, database: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let .Some(current) = lock_identity(id)? else { return false }
+            if current != verified_salt || !active_account(id)? { return false }
+            let expires = now+28800
+            let _ = sql"DELETE FROM rain_access WHERE expires <= $now".exec()?
+            if database {
+                let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now".exec()?
+                let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+            }
+            let _ = sql"INSERT INTO rain_access(token,account_id,seen_at,expires) VALUES($token,$id,$now,$expires)".exec()?
+            true
+        }
+    })?
 }
 
 @derive(sql.Row)
@@ -82,13 +104,25 @@ priv fn resolved_session(row: Option<ActiveSession>, token: str, now: i64, refre
     let .Some(current) = row else { return .None }
     let threshold = now-60
     if refresh && current.seen_at <= threshold {
-        let _ = sql"UPDATE rain_access SET seen_at=$now WHERE token=$token AND seen_at<=$threshold".exec()?
+        let changed = sql"UPDATE rain_access SET seen_at=$now WHERE token=$token AND seen_at<=$threshold AND expires>$now".exec()?
+        // A concurrent request may have refreshed the same token, or an
+        // operator may have revoked it since the lookup. Distinguish the two.
+        if changed == 0 {
+            let id = current.id
+            if sql"SELECT count(*) FROM rain_access WHERE token=$token AND account_id=$id AND seen_at>$threshold AND expires>$now".scalar<i64>()? != 1 { return .None }
+        }
     }
     .Some(Principal { id:current.id, name:current.name.clone() })
 }
 
 priv fn revoke_access(token: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM rain_access WHERE token=$token".exec()?
+}
+
+priv fn revoke_identity(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM rain_access WHERE account_id=$id".exec()?
+    let _ = sql"DELETE FROM rain_sessions WHERE account_id=$id".exec()?
+    let _ = sql"DELETE FROM rain_recoveries WHERE account_id=$id".exec()?
 }
 
 priv fn manage_access(action: str, id: i64) needs { sql.Db } fails { sql.Error } {
@@ -98,16 +132,47 @@ priv fn manage_access(action: str, id: i64) needs { sql.Db } fails { sql.Error }
                 let _ = sql"DELETE FROM rain_access".exec()?
                 let _ = sql"DELETE FROM rain_sessions".exec()?
                 let _ = sql"DELETE FROM rain_invites".exec()?
+                let _ = sql"DELETE FROM rain_recoveries".exec()?
             } else {
+                let _ = lock_identity(id)?
                 if action == "suspend" {
                     let _ = sql"INSERT INTO rain_suspended(account_id) VALUES($id) ON CONFLICT DO NOTHING".exec()?
                 }
-                let _ = sql"DELETE FROM rain_access WHERE account_id=$id".exec()?
-                let _ = sql"DELETE FROM rain_sessions WHERE account_id=$id".exec()?
+                revoke_identity(id)?
                 if action == "resume" {
                     let _ = sql"DELETE FROM rain_suspended WHERE account_id=$id".exec()?
                 }
             }
+        }
+    })?
+}
+
+priv const RECOVERY_TTL: i64 = 900
+
+// Only the CLI returns the raw code. Reissue replaces the prior fingerprint.
+priv fn grant_recovery(id: i64, token: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if lock_identity(id)?.is_none() || !active_account(id)? { return false }
+            let expires = now+RECOVERY_TTL
+            let _ = sql"DELETE FROM rain_recoveries WHERE expires <= $now".exec()?
+            let _ = sql"INSERT INTO rain_recoveries(account_id,token,expires) VALUES($id,$token,$expires) ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,expires=excluded.expires".exec()?
+            true
+        }
+    })?
+}
+
+// Hash outside the writer transaction. Recheck the exact code and expiry
+// after taking the lock so a later recovery, suspension or revoke wins.
+priv fn replace_credential(id: i64, token: str, salt: str, digest: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if lock_identity(id)?.is_none() || !active_account(id)? { return false }
+            let now = web_now()
+            if sql"DELETE FROM rain_recoveries WHERE account_id=$id AND token=$token AND expires>$now".exec()? != 1 { return false }
+            if sql"UPDATE rain_accounts SET salt=$salt,digest=$digest WHERE id=$id".exec()? != 1 { fail sql.Error.Internal }
+            revoke_identity(id)?
+            true
         }
     })?
 }
@@ -119,6 +184,17 @@ priv fn take_invite(raw: str, now: i64) -> bool needs { sql.Db } fails { sql.Err
 }
 
 priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if runtime_version()? != WEB_VERSION { return debug_error("Run rain migrate before managing access") }
+    if args.len() == 3 && args[1] == "recover" {
+        let id = std.num.parse_i64(args[2]) ?? 0
+        if id < 1 || std.text.show(id) != args[2] { return debug_error("Expected access recover ID") }
+        let raw = nonce()?
+        let now = web_now()
+        let expires = now+RECOVERY_TTL
+        if !grant_recovery(id,fingerprint(raw),now)? { return debug_error("Account is unavailable for recovery") }
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"account_id\":$id,\"recovery_code\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
+        return 0u8
+    }
     if args.len() == 2 && args[1] == "invite" {
         let raw = nonce()?
         let token = fingerprint(raw)
@@ -129,7 +205,7 @@ priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std
         std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"invite\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
         return 0u8
     }
-    if args.len() != 3 { return debug_error("Expected access invite, suspend ID, resume ID, revoke ID or reset --all") }
+    if args.len() != 3 { return debug_error("Expected access invite, recover ID, suspend ID, resume ID, revoke ID or reset --all") }
     let action = args[1].clone()
     let id = std.num.parse_i64(args[2]) ?? 0
     if action == "reset" && args[2] == "--all" {
@@ -153,7 +229,7 @@ priv fn admit_credential(name: str, now: i64) -> bool needs { sql.Db } fails { s
     charge(fingerprint(name),minute,6)?
 }
 
-priv const WEB_VERSION: i64 = 2
+priv const WEB_VERSION: i64 = 3
 
 priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
     if sql.Db.dialect() is .Postgres {
@@ -164,7 +240,7 @@ priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
 
 priv fn runtime_ready() -> bool needs { sql.Db } fails { sql.Error } {
     if runtime_version()? != WEB_VERSION { return false }
-    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash,rain_live WHERE 1=0".scalar<i64>()?
+    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_recoveries,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash,rain_live WHERE 1=0".scalar<i64>()?
     live_sequence()? >= 0 && content_ready()? && debug_ready()?
 }
 
@@ -367,43 +443,82 @@ priv fn password_hash(password: str, salt: str) -> str fails { sql.Error } {
     std.enc.hex_str(digest)
 }
 
-priv fn cookie_value(header: str, name: str) -> str {
-    let prefix = "$name="
-    for part in header.split(";") {
-        let item = part.trim()
-        if item.starts_with(prefix) && item.len() <= 2048 { return item[prefix.len()..].clone() }
-    }
-    ""
+// Explicitly bind the cookie namespace to the deployment, never to a request
+// header. Production accepts only host-bound cookies issued on the TLS origin.
+priv service Cookies {
+    fn secure() -> bool
+    fn signed_out() -> bool
 }
 
-priv fn session_key(req: http.Request) -> str {
-    cookie_value(req.header("cookie") ?? "", "rain_session")
+priv layer CookiePolicy(production: bool, expired: bool): Cookies {
+    fn secure() -> bool { production }
+    fn signed_out() -> bool { expired }
+}
+
+priv layer LocalCookies: Cookies {
+    fn secure() -> bool { false }
+    fn signed_out() -> bool { false }
+}
+
+priv fn cookie_name(name: str) -> str needs { Cookies } {
+    if Cookies.secure() { "__Host-$name" } else { name.clone() }
+}
+
+priv fn browser_cookie(name: str, value: str, seconds: u64) -> str needs { Cookies } {
+    let field = cookie_name(name)
+    let suffix = if Cookies.secure() { "; Secure" } else { "" }
+    "$field=$value; Path=/; HttpOnly; SameSite=Strict; Max-Age=$seconds$suffix"
+}
+
+priv fn cookie_value(header: str, name: str) -> str {
+    let prefix = "$name="
+    let result: Option<str> = .None
+    for part in header.split(";") {
+        let item = part.trim()
+        if item.starts_with(prefix) {
+            if result.is_some() || item.len() > 2048 { return "" }
+            result = .Some(item[prefix.len()..].clone())
+        }
+    }
+    result ?? ""
+}
+
+priv fn session_key(req: http.Request) -> str needs { Cookies } {
+    if Cookies.signed_out() { return "" }
+    cookie_value(req.header("cookie") ?? "",cookie_name("rain_session"))
+}
+
+priv fn guest_seed(req: http.Request) -> str needs { Cookies } {
+    let seed = cookie_value(req.header("cookie") ?? "",cookie_name("rain_csrf"))
+    if seed.len() != 64 { return "" }
+    for i in 0..64 {
+        let b = seed.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return "" }
+    }
+    seed
 }
 
 priv fn fingerprint(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(raw)) }
 
 pub service Sessions {
-    fn issue(id: i64) -> str fails { sql.Error }
+    fn issue(id: i64, verified_salt: str) -> Option<str> fails { sql.Error }
     fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error }
     fn revoke(raw: str) fails { sql.Error }
 }
 
 priv layer DatabaseSessions: Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    fn issue(id: i64) -> str fails { sql.Error } {
+    fn issue(id: i64, verified_salt: str) -> Option<str> fails { sql.Error } {
         let raw = nonce()?
         let token = fingerprint(raw)
         let now = web_now()
-        let expires = now + 28800
-        let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now".exec()?
-        let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
-        start_access(token,id,now)?
-        raw
+        if !start_access(token,id,verified_salt,now,true)? { return .None }
+        .Some(raw)
     }
     fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error } {
         if raw.len() != 64 { return .None }
         let token = fingerprint(raw)
         let now = web_now()
-        let row = sql"SELECT a.id AS id, a.name AS name,t.seen_at AS seen_at FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id JOIN rain_access t ON t.account_id=a.id AND t.token=s.token WHERE s.token=$token AND s.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=a.id)".query_opt<ActiveSession>()?
+        let row = sql"SELECT a.id AS id, a.name AS name,t.seen_at AS seen_at FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id JOIN rain_access t ON t.account_id=a.id AND t.token=s.token WHERE s.token=$token AND s.expires>$now AND t.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=a.id)".query_opt<ActiveSession>()?
         resolved_session(row,token,now,refresh)?
     }
     fn revoke(raw: str) fails { sql.Error } {
@@ -437,11 +552,11 @@ priv fn open_session(key: [u8], raw: str) -> Option<Claims> {
 }
 
 priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    fn issue(id: i64) -> str fails { sql.Error } {
+    fn issue(id: i64, verified_salt: str) -> Option<str> fails { sql.Error } {
         let now = web_now()
         let raw = seal_session(key, Claims { id, expires: now + 28800 })?
-        start_access(fingerprint(raw),id,now)?
-        raw
+        if !start_access(fingerprint(raw),id,verified_salt,now,false)? { return .None }
+        .Some(raw)
     }
     fn resolve(raw: str, refresh: bool) -> Option<Principal> fails { sql.Error } {
         let .Some(c) = open_session(key,raw) else { return .None }
@@ -466,16 +581,21 @@ priv fn csrf_token(raw: str, seed: str) -> str {
     ""
 }
 
-priv fn csrf_reply(req: http.Request, raw: str) -> http.Response needs { std.sys.Random } fails { sql.Error } {
-    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+priv fn guest_response(move response: http.Response, seed: str) -> http.Response needs { Cookies } {
+    response.with_header("Set-Cookie",browser_cookie("rain_session","",0)).with_added_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800))
+}
+
+priv fn csrf_reply(req: http.Request, raw: str) -> http.Response needs { Cookies, std.sys.Random } fails { sql.Error } {
+    let seed = guest_seed(req)
     if raw.is_empty() && seed.len() != 64 { seed = nonce()? }
     let response = http.Response.json(200,CsrfToken { token: csrf_token(raw,seed) })
     if !raw.is_empty() { return response }
-    response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800")
+    response.with_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800))
 }
 
 priv const BROWSER: str = r####"<script>
 (() => {
+  addEventListener('pageshow',event=>{if(event.persisted)location.reload()})
   let navigation=0, timer
   const flash=document.getElementById('rain-flash')
   function announce(message) {
@@ -662,18 +782,54 @@ priv fn form_fields(req: http.Request) -> Vec<(str,str)> {
     http.Form.parse(text)
 }
 
+// Use this for scalar fields where two different values must never be accepted.
+pub fn form_value(pairs: [(str,str)], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..pairs.len() {
+        if pairs[i].0 != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(pairs[i].1.clone())
+    }
+    found
+}
+
+// The HTTP parser validates line framing. Search only the remaining field
+// lines after the first value so no second interpretation reaches policy.
+priv fn repeated_header(req: http.Request, name: str) -> bool {
+    let fields = req.head().headers
+    let first = http.header_in(req.rx.view_of(),fields,name) ?? return false
+    let after = first.off + first.len
+    let end = fields.off + fields.len
+    if after >= end { return false }
+    let remaining = std.bytes.Span { off:after, len:end-after }
+    (try http.header_in(req.rx.view_of(),remaining,name)).is_ok()
+}
+
+priv fn ambiguous_request(req: http.Request) -> bool {
+    if repeated_header(req,"cookie") || repeated_header(req,"authorization") { return true }
+    if req.route_id() == 900005 {
+        return repeated_header(req,"origin") || repeated_header(req,"upgrade") || repeated_header(req,"sec-websocket-key") || repeated_header(req,"sec-websocket-version")
+    }
+    if req.method() == .Get || req.method() == .Head { return false }
+    repeated_header(req,"origin") || repeated_header(req,"content-type") || repeated_header(req,"x-csrf-token") || repeated_header(req,"x-rain-upload") || repeated_header(req,"upload-offset") || repeated_header(req,"x-rain-filename")
+}
+
+priv fn invalid_headers() -> http.Response {
+    http.Response.error_json(400,"ambiguous_headers","Send each security-sensitive header once")
+}
+
 priv fn hidden_field(name: str, value: str) -> Markup {
     Markup { html: "<input type=\"hidden\" name=\"${view_escape(name)}\" value=\"${view_escape(value)}\">" }
 }
 
-priv fn csrf_field(req: http.Request, seed: str) -> Markup {
+priv fn csrf_field(req: http.Request, seed: str) -> Markup needs { Cookies } {
     hidden_field("_csrf",csrf_token(session_key(req),seed))
 }
 
-priv fn flash_key(req: http.Request) -> str {
+priv fn flash_key(req: http.Request) -> str needs { Cookies } {
     let token = session_key(req)
     if !token.is_empty() { return fingerprint("session/$token") }
-    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+    let seed = guest_seed(req)
     if seed.len() == 64 { return fingerprint("guest/$seed") }
     ""
 }
@@ -689,7 +845,7 @@ priv fn set_flash(key: str, message: str) needs { sql.Db, std.sys.Clock } fails 
 @derive(sql.Row)
 priv struct FlashRow { message: str }
 
-priv fn take_flash(req: http.Request) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn take_flash(req: http.Request) -> str needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
     let key = flash_key(req)
     if key.is_empty() || req.method() != .Get { return "" }
     let now = web_now()
@@ -701,7 +857,7 @@ priv fn fragment_response(content: Markup) -> http.Response {
     private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html.clone())))
 }
 
-priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, content: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, content: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
     let visit = (req.header("x-inertia") ?? "") == "true"
     if !visit && (req.header("hx-request") ?? "") == "true" { return fragment_response(content) }
     let url = std.text.from_utf8_slice(req.path()) ?? return forbidden()
@@ -728,11 +884,14 @@ priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, 
     private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(page.html)))
 }
 
-priv fn csrf_valid(req: http.Request, raw: str) -> bool {
+priv fn csrf_valid(req: http.Request, raw: str) -> bool needs { Cookies } {
     if req.method() == .Get || req.method() == .Head { return true }
-    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+    let seed = guest_seed(req)
     let expected = csrf_token(raw,seed)
-    let sent = if form_request(req) { http.Form.get_cloned(form_fields(req),"_csrf") ?? "" } else { req.header("x-csrf-token") ?? "" }
+    let sent = if form_request(req) {
+        if req.header("x-csrf-token").is_some() { return false }
+        form_value(form_fields(req),"_csrf") ?? ""
+    } else { req.header("x-csrf-token") ?? "" }
     !expected.is_empty() && std.crypto.ct_eq(expected,sent)
 }
 
@@ -743,13 +902,74 @@ priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails 
     id
 }
 
-priv fn authenticate(req: http.Request, register: bool, registration: str) -> http.Response
-    needs { Sessions, Live, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+@derive(std.Json)
+priv struct RecoveryInput { name: str, code: str, password: str }
+
+// Check singleton keys after JSON unescaping. Bound this pass to the small
+// credential routes and four known security fields.
+priv fn credential_json<T: std.Json>(req: http.Request) -> Option<T> {
+    let doc = std.json.Doc.parse_bytes(req.body_bytes()) ?? return .None
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let fields = root.fields()
+    let seen: Vec<str> = []
+    while fields.next(root) is .Some(entry) {
+        let key = entry.key_str()
+        if key != "name" && key != "password" && key != "invitation" && key != "code" { continue }
+        if seen.contains(key) { return .None }
+        seen.push(key.clone())
+    }
+    .Some(doc.decode<T>() ?? return .None)
+}
+
+priv fn invalid_recovery() -> http.Response {
+    http.Response.error_json(403,"recovery","Check the name and request a new recovery code")
+}
+
+// A notice is best effort. The credential transaction has already committed.
+priv fn credential_flash(key: str, message: str) needs { sql.Db, Trace, std.sys.Clock } {
+    set_flash(key,message) ?? return Trace.mark(.FlashSkipped)
+}
+
+priv fn recover_account(req: http.Request, raw: str) -> http.Response
+    needs { Cookies, Sessions, Trace, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
+    if !raw.is_empty() && Sessions.resolve(raw,false)?.is_some() {
+        return http.Response.error_json(409,"recovery","Sign out before using a recovery code")
+    }
+    let input = if form_request(req) {
+        let pairs = form_fields(req)
+        RecoveryInput { name: form_value(pairs,"name") ?? "", code: form_value(pairs,"code") ?? "", password: form_value(pairs,"password") ?? "" }
+    } else { credential_json<RecoveryInput>(req) ?? return http.Response.error_json(400,"recovery","Expected name, code and password") }
+    let name = input.name.trim()
+    let fields = Validation {}
+    fields.length("name",name,1,48)
+    fields.length("password",input.password,12,256)
+    if !fields.errors.is_empty() { return fields.response() }
+    if input.code.len() != 64 { return invalid_recovery() }
+    let now = web_now()
+    if !admit_credential(name,now)? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
+    let token = fingerprint(input.code)
+    let .Some(id) = sql"SELECT r.account_id FROM rain_recoveries r JOIN rain_accounts a ON a.id=r.account_id WHERE r.token=$token AND r.expires>$now AND a.name=$name".scalar_opt<i64>()? else { return invalid_recovery() }
+    let salt = nonce()?
+    let digest = password_hash(input.password,salt)?
+    let seed = nonce()?
+    if !replace_credential(id,token,salt,digest)? { return invalid_recovery() }
+    if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
+        credential_flash(fingerprint("guest/$seed"),"Password changed. Sign in again.")
+    }
+    let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
+    guest_response(move response,seed)
+}
+
+priv fn authenticate(req: http.Request, register: bool, registration: str) -> http.Response
+    needs { Cookies, Sessions, Trace, Live, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    if register && registration != "open" && registration != "invite" { return http.Response.error_json(403,"registration","Registration is closed") }
     let c = if form_request(req) {
         let pairs = form_fields(req)
-        Credentials { name: http.Form.get_cloned(pairs,"name") ?? "", password: http.Form.get_cloned(pairs,"password") ?? "" }
-    } else { std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return http.Response.error_json(400,"credentials","Expected name and password") }
+        Credentials { name: form_value(pairs,"name") ?? "", password: form_value(pairs,"password") ?? "", invitation:form_value(pairs,"invitation") }
+    } else { credential_json<Credentials>(req) ?? return http.Response.error_json(400,"credentials","Expected name and password") }
     let name = c.name.trim()
     let fields = Validation {}
     fields.length("name",name,1,48)
@@ -757,11 +977,12 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
     if !fields.errors.is_empty() { return fields.response() }
     if !admit_credential(name,web_now())? { return http.Response.error_json(429,"rate_limit","Try again next minute") }
     let id: i64 = 0
+    let verified_salt = ""
     if register {
-        if registration != "open" && registration != "invite" { return http.Response.error_json(403,"registration","Registration is closed") }
-        let invitation = if form_request(req) { http.Form.get_cloned(form_fields(req),"invitation") ?? "" } else { c.invitation ?? "" }
+        let invitation = c.invitation ?? ""
         let now = web_now()
         let salt = nonce()?
+        verified_salt = salt.clone()
         let digest = password_hash(c.password, salt)?
         id = sql.tx_write(|mut tx: sql.Tx| -> i64 {
             provide { sql.InTx(tx.id()) } {
@@ -776,18 +997,18 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
         if !std.crypto.ct_eq(digest, candidate.digest) || candidate.id <= 0 {
             return http.Response.error_json(401,"credentials","Incorrect name or password")
         }
-        if !active_account(candidate.id)? { return http.Response.error_json(401,"credentials","Incorrect name or password") }
+        verified_salt = candidate.salt.clone()
         id = candidate.id
     }
     if id == 0 { return http.Response.error_json(403,"invitation","A valid invitation is required") }
+    let .Some(raw) = Sessions.issue(id,verified_salt)? else { return http.Response.error_json(401,"credentials","Incorrect name or password") }
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
-    let raw = Sessions.issue(id)?
     if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
-        set_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })?
+        credential_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })
     }
     let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name }) }
-    response.with_header("Set-Cookie","rain_session=$raw; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800")
+    response.with_header("Set-Cookie",browser_cookie("rain_session",raw,28800))
 }
 
 pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","Access denied") }
@@ -804,37 +1025,49 @@ priv fn registration_form(mode: str) -> Markup {
 }
 
 // Revalidate after a potentially blocking read and before committing a staged write.
-pub fn still_authorized(user: Principal, req: http.Request) -> bool needs { Sessions, sql.Db } fails { sql.Error } {
+pub fn still_authorized(user: Principal, req: http.Request) -> bool needs { Cookies, Sessions, sql.Db } fails { sql.Error } {
     let .Some(current) = Sessions.resolve(session_key(req),false)? else { return false }
     current.id == user.id && web_allowed(current,req)?
 }
 
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
-    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
+    needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
     if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
     Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
     if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return early }
     let route = req.route_id()
     if route == 900006 { return csrf_reply(req,token)? }
-    if route == 900001 || route == 900002 {
+    if route == 900001 || route == 900002 || route == 900009 {
         Trace.mark(.Authentication)
+        if !req.query().is_empty() { return http.Response.error_json(400,"credentials","Use the request body only") }
+        if !form_request(req) && (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" { return http.Response.error_json(415,"content_type","Use application/json or a native form") }
+        if route == 900009 { return recover_account(req,token)? }
         return authenticate(req, route == 900001,registration)?
     }
     if route == 900003 {
         Sessions.revoke(token)?
         Live.revoke(token)
         let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
-        return response.with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        return response.with_header("Set-Cookie",browser_cookie("rain_session","",0))
     }
     let actor = Sessions.resolve(token,true)?
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
     if route == 0 {
-        let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+        let seed = guest_seed(req)
         if token.is_empty() && seed.len() != 64 { seed = nonce()? }
         Trace.mark(.Page)
+        // Never use a revoked token as the key for a flash or hidden form.
+        if actor.is_none() && !token.is_empty() {
+            seed = nonce()?
+            let secure = Cookies.secure()
+            provide { CookiePolicy(secure,true) } {
+                let response = web_page(req,.None,csrf_field(req,seed),registration_form(registration))?
+                return guest_response(move response,seed)
+            }
+        }
         let response = web_page(req,actor,csrf_field(req,seed),registration_form(registration))?
-        if token.is_empty() { return response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800") }
+        if token.is_empty() { return response.with_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800)) }
         return response
     }
     let .Some(user) = actor else { return unauthorized() }
@@ -846,7 +1079,7 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
     web_action(user,req)?
 }
 
-priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+priv fn guarded(req: http.Request, token: str, registration: str) -> http.Response needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
     let response = web_reply(req, token,registration) catch {
         sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
         sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
@@ -855,6 +1088,17 @@ priv fn guarded(req: http.Request, token: str, registration: str) -> http.Respon
     }
     if response.status == 429 { Trace.mark(.RateLimited) }
     if response.status == 422 { Trace.mark(.Validation) }
+    if form_request(req) && req.route_id() == 900009 && response.status >= 400 && response.status < 500 {
+        // Return a usable retry link without copying any input back into HTML.
+        let message = match response.status {
+            409 => "Sign out before using a recovery code.",
+            422 => "Check your account name and new password length.",
+            429 => "Try again in a minute.",
+            _ => "Check your account name and request a fresh recovery code if needed.",
+        }
+        let page = http.SafeHtml.raw_trusted("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Reset password</title><main><h1>Password unchanged</h1><p>$message</p><a href='/'>Return to sign in</a></main>")
+        return web_after(req,http.Response.html(response.status,move page))
+    }
     if form_request(req) && response.status >= 400 && response.status < 500 && (req.route_id() == 900001 || req.route_id() == 900002) && response.status != 403 {
         let message = match response.status { 409 => "Name already in use", 422 => "Check your name and password length", 429 => "Try again in a minute", _ => "Incorrect name or password" }
         set_flash(flash_key(req),message) ?? return response
@@ -1111,9 +1355,10 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     for i in 0..routes.len() { b.add_endpoint(routes[i].with_max_body(65536),i.to_u32())? }
     b.add_endpoint(http.get_route("/auth/csrf"),900006)?
     contract_routes(mut b)?
-    b.add_endpoint(http.post_route("/auth/register").with_max_body(65536),900001)?
-    b.add_endpoint(http.post_route("/auth/login").with_max_body(65536),900002)?
-    b.add_endpoint(http.post_route("/auth/logout").with_max_body(65536),900003)?
+    b.add_endpoint(http.post_route("/auth/recover").with_max_body(8192),900009)?
+    b.add_endpoint(http.post_route("/auth/register").with_max_body(8192),900001)?
+    b.add_endpoint(http.post_route("/auth/login").with_max_body(8192),900002)?
+    b.add_endpoint(http.post_route("/auth/logout").with_max_body(8192),900003)?
     b.add_endpoint(http.get_route("/auth/me"),900004)?
     b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
 }
@@ -1129,7 +1374,22 @@ priv fn probe() -> http.Response needs { sql.Db } {
     http.Response.text(503,"unavailable")
 }
 
-priv layer RainStream(instance: str, expected: str, authority: str, production: bool, recording: bool, registration: str): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
+// Apply common headers to errors as well as handler responses. Applications
+// can set a custom CSP, CORP or Referrer-Policy in web_after.
+priv fn protect_response(move response: http.Response) -> http.Response {
+    if response.content_type.starts_with("text/html") && response.header("Content-Security-Policy").is_none() {
+        response = response.with_added_header("Content-Security-Policy",VIEW_POLICY)
+    }
+    if response.header("Cross-Origin-Resource-Policy").is_none() {
+        response = response.with_added_header("Cross-Origin-Resource-Policy","same-origin")
+    }
+    if response.header("Referrer-Policy").is_none() {
+        response = response.with_added_header("Referrer-Policy","same-origin")
+    }
+    response.with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY")
+}
+
+priv layer RainStream(instance: str, expected: str, authority: str, recording: bool, registration: str): http.StreamApp needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -1151,7 +1411,10 @@ priv layer RainStream(instance: str, expected: str, authority: str, production: 
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
         let queries = -1i64
-        let response = if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
+        let response = if ambiguous_request(req) {
+            Trace.mark(.AmbiguousHeaders)
+            invalid_headers()
+        } else if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             Trace.mark(.OriginDenied)
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { Trace.mark(.Unmatched); error }
@@ -1180,17 +1443,12 @@ priv layer RainStream(instance: str, expected: str, authority: str, production: 
                 handled
             }
         } else { guarded(req,token,registration) }
-        if production {
-            if response.header("Set-Cookie") is .Some(cookie) {
-                response = response.with_header("Set-Cookie","$cookie; Secure")
-            }
-        }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
         if recording && route != 900007 && route != 900008 {
             record_request(req,request_id,queries,response.status,(std.sys.Clock.now()-start)/1000) catch { err => trace_write_failed(err) }
         }
         observe(start,route,response.status,request_id)
-        http.write_response(mut tx,response.with_header("X-Request-ID",request_id).with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
+        http.write_response(mut tx,protect_response(move response).with_header("X-Request-ID",request_id),date,close,mode)
         .Respond
     }
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
@@ -1285,7 +1543,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str, port
 
 priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u16, recording: bool) needs { std.sys.Env, Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
     let instance = "${std.enc.hex_str(std.sys.Random.bytes(8) ?? [])}-$port"
-    provide { LiveHub, RainStream(instance,origin,host,production,recording,registration_mode(production)) } {
+    provide { CookiePolicy(production,false), LiveHub, RainStream(instance,origin,host,recording,registration_mode(production)) } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,port)?
         std.sys.Stdio.eprintln("Rain • http://127.0.0.1:$port")
@@ -1313,21 +1571,23 @@ priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, port: u1
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
+priv layer PolicyTest: http.App needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(res) { return res }
-        return guarded(req,session_key(req),"open")
+        if ambiguous_request(req) { Trace.mark(.AmbiguousHeaders); return protect_response(invalid_headers()) }
+        if http.unmatched_response(req) is .Some(res) { return protect_response(move res) }
+        protect_response(guarded(req,session_key(req),"open"))
     }
 }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, LocalCookies, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
-    let id = signup(name,nonce()?,"fixture")?
-    let raw = Sessions.issue(id)?
+    let salt = nonce()?
+    let id = signup(name,salt,"fixture")?
+    let .Some(raw) = Sessions.issue(id,salt)? else { fail sql.Error.Internal }
     "rain_session=$raw"
 }
 
@@ -1338,8 +1598,9 @@ priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> 
 }
 
 priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.Error } {
-    let first = Sessions.issue(1)?
-    let second = Sessions.issue(1)?
+    assert Sessions.issue(1,"stale")?.is_none()
+    let .Some(first) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
+    let .Some(second) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
     assert Sessions.resolve(first,false)?.is_some()
     let old = web_now()-61
     let token = fingerprint(first)
@@ -1350,18 +1611,19 @@ priv fn exercise_access() needs { sql.Db, Sessions, std.sys.Clock } fails { sql.
     assert sql"SELECT seen_at FROM rain_access WHERE token=$token".scalar<i64>()? == web_now()
     manage_access("suspend",1)?
     assert !active_account(1)?
+    assert Sessions.issue(1,"sample")?.is_none()
     assert Sessions.resolve(first,false)?.is_none()
     manage_access("resume",1)?
     assert active_account(1)?
     assert Sessions.resolve(second,false)?.is_none()
-    let third = Sessions.issue(1)?
+    let .Some(third) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
     let cutoff = web_now()-1800
     let _ = sql"UPDATE rain_access SET seen_at=$cutoff".exec()?
     assert Sessions.resolve(third,false)?.is_none()
-    let current = Sessions.issue(1)?
+    let .Some(current) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
     manage_access("revoke",1)?
     assert Sessions.resolve(current,false)?.is_none()
-    let fresh = Sessions.issue(1)?
+    let .Some(fresh) = Sessions.issue(1,"sample")? else { fail sql.Error.Internal }
     manage_access("reset",0)?
     assert Sessions.resolve(fresh,false)?.is_none()
 }
@@ -1373,6 +1635,177 @@ test "session lifecycle is enforced for database and encrypted cookies" {
         exercise_access()?
         let key = std.enc.hex_decode_vec(nonce()?)?
         provide { CookieSessions(move key) } { exercise_access()? }
+    }
+}
+
+test "runtime 3 upgrades an existing account without replaying application backfill" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Existing")?
+        sql.exec_script("DROP TABLE rain_recoveries; DELETE FROM rain_runtime; INSERT INTO rain_runtime(version) VALUES(2)")?
+        assert !runtime_ready()?
+        install_runtime()?
+        install_runtime()?
+        assert runtime_ready()?
+        assert runtime_version()? == 3
+        assert sql"SELECT count(*) FROM rain_recoveries".scalar<i64>()? == 0
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+    }
+}
+
+test "replacement, expiration, suspension, revoke and restore cancel recovery codes" {
+    provide { WebTests } {
+        install_runtime()?
+        let _ = test_session("Recover")?
+        let _ = test_session("Other")?
+        let now = web_now()
+        let token = fingerprint(nonce()?)
+        let other = fingerprint(nonce()?)
+        assert !grant_recovery(99,token,now)?
+        assert grant_recovery(1,token,now-RECOVERY_TTL)?
+        assert !replace_credential(1,token,"new","digest")?
+        assert grant_recovery(1,token,now)?
+        assert !replace_credential(2,token,"new","digest")?
+        assert grant_recovery(1,other,now)?
+        assert !replace_credential(1,token,"new","digest")?
+        manage_access("suspend",1)?
+        assert !grant_recovery(1,token,now)?
+        manage_access("resume",1)?
+        assert !replace_credential(1,other,"new","digest")?
+        for action in ["revoke","reset"] {
+            assert grant_recovery(1,token,now)?
+            manage_access(action,1)?
+            assert !replace_credential(1,token,"new","digest")?
+        }
+    }
+}
+
+test "recovery rollback preserves both the active session and unused code" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Recover")?
+        let token = fingerprint(nonce()?)
+        assert grant_recovery(1,token,web_now())?
+        sql.exec_script("CREATE TRIGGER no_password BEFORE UPDATE ON rain_accounts BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        assert (try replace_credential(1,token,"new","digest")).is_err()
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+        assert sql"SELECT count(*) FROM rain_recoveries WHERE token=$token".scalar<i64>()? == 1
+        sql.exec_script("DROP TRIGGER no_password")?
+        assert replace_credential(1,token,"new","digest")?
+        assert !replace_credential(1,token,"second","digest")?
+        assert as_user(cookie,.Get,"/auth/me").status == 401
+    }
+}
+
+test "password recovery revokes both providers and rejects stale password checks" {
+    provide { WebTests } {
+        install_runtime()?
+        let old = test_session("Recover")?
+        let spare = test_session("Other")?
+        let salt = sql"SELECT salt FROM rain_accounts WHERE id=1".scalar<str>()?
+        let token = fingerprint(nonce()?)
+        assert grant_recovery(1,token,web_now())?
+        let key = std.enc.hex_decode_vec(nonce()?)?
+        provide { CookieSessions(move key) } {
+            let .Some(active) = Sessions.issue(1,salt)? else { fail sql.Error.Internal }
+            assert Sessions.resolve(active,false)?.is_some()
+            assert replace_credential(1,token,"fresh","changed")?
+            assert Sessions.resolve(active,false)?.is_none()
+            assert Sessions.issue(1,salt)?.is_none()
+            assert Sessions.issue(1,"fresh")?.is_some()
+        }
+        assert Sessions.issue(1,salt)?.is_none()
+        assert as_user(old,.Get,"/auth/me").status == 401
+        assert as_user(spare,.Get,"/auth/me").status == 200
+    }
+}
+
+priv fn recovery_request(seed: str, body: str) -> http.TestReq {
+    http.TestReq.new(.Post,"/auth/recover").header("Cookie","rain_csrf=$seed").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",seed)).body_text(body)
+}
+
+test "JSON credential fields reject repeated names including escaped keys" {
+    provide { WebTests } {
+        install_runtime()?
+        let seed = fingerprint("guest")
+        let body = r#"{"name":"Member","password":"first password","pass\u0077ord":"other password"}"#
+        let request = http.TestReq.new(.Post,"/auth/register").header("Cookie","rain_csrf=$seed").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",seed))
+        assert http.call_req(request.body_text(body)).status == 400
+        let repeated = r#"{"name":"Member","code":"first","code":"second","password":"test password"}"#
+        assert http.call_req(recovery_request(seed,repeated)).status == 400
+        assert sql"SELECT count(*) FROM rain_accounts".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM rain_attempts".scalar<i64>()? == 0
+    }
+}
+
+test "a flash failure cannot hide successful recovery or a fresh session" {
+    provide { WebTests } {
+        install_runtime()?
+        let _ = test_session("Member")?
+        let code = fingerprint("single-use")
+        assert grant_recovery(1,fingerprint(code),web_now())?
+        sql.exec_script("CREATE TRIGGER block_flash BEFORE INSERT ON rain_flash BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        let seed = fingerprint("browser")
+        let secret = "temporary test password"
+        let input = RecoveryInput { name:"Member", code, password:secret.clone() }
+        Trace.reset()
+        let request = recovery_request(seed,std.json.encode(input)).header("X-Rain-Form","true")
+        let result = http.call_req(request)
+        assert result.status == 204
+        assert Trace.snapshot().stages.contains("FlashSkipped")
+        let fresh = cookie_value(result.headers_all("Set-Cookie")[1],"rain_csrf")
+        let login = http.TestReq.new(.Post,"/auth/login").header("Cookie","rain_csrf=$fresh").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",fresh)).header("X-Rain-Form","true")
+        Trace.reset()
+        let signed = http.call_req(login.body_text(std.json.encode(Credentials { name:"Member",password:secret })))
+        assert signed.status == 200
+        assert signed.has_header("Set-Cookie")
+        assert Trace.snapshot().stages.contains("FlashSkipped")
+    }
+}
+
+test "native recovery failure preserves status and never echoes credentials" {
+    provide { WebTests } {
+        install_runtime()?
+        let seed = fingerprint("guest")
+        let code = fingerprint("example")
+        let csrf = csrf_token("",seed)
+        let form = http.TestReq.new(.Post,"/auth/recover").header("Cookie","rain_csrf=$seed").header("Content-Type","application/x-www-form-urlencoded")
+        let response = http.call_req(form.body_text("_csrf=$csrf&name=PrivateName&password=PrivatePassword&code=$code"))
+        assert response.status == 403
+        let body = response.body_text()?
+        assert body.contains("Return to sign in")
+        assert !body.contains("Private")
+        assert !body.contains(code)
+        assert !body.contains(csrf)
+    }
+}
+
+test "recovery requires CSRF and a signed-out browser, then requires login with the new password" {
+    provide { WebTests } {
+        install_runtime()?
+        let old = test_session("Recover")?
+        let seed = nonce()?
+        let code = nonce()?
+        let token = fingerprint(code)
+        let secret = nonce()?
+        assert grant_recovery(1,token,web_now())?
+        let body = std.json.encode(RecoveryInput { name:"Recover", code:code.clone(), password:secret.clone() })
+        let missing = http.TestReq.new(.Post,"/auth/recover").header("Content-Type","application/json").body_text(body)
+        assert http.call_req(missing).status == 403
+        assert as_user(old,.Post,"/auth/recover",body).status == 409
+        assert http.call_req(recovery_request(seed,body.replace("Recover","Other"))).status == 403
+        let success = http.call_req(recovery_request(seed,body))
+        assert success.status == 204
+        assert success.body.is_empty()
+        let cookies = success.headers_all("Set-Cookie")
+        assert cookies.len() == 2
+        assert cookies[0].contains("Max-Age=0")
+        let fresh = cookie_value(cookies[1],"rain_csrf")
+        assert fresh.len() == 64 && fresh != seed
+        assert http.call_req(recovery_request(fresh,body)).status == 403
+        assert as_user(old,.Get,"/auth/me").status == 401
+        let login = http.TestReq.new(.Post,"/auth/login").header("Cookie","rain_csrf=$fresh").header("Content-Type","application/json").header("X-CSRF-Token",csrf_token("",fresh))
+        assert http.call_req(login.body_text(std.json.encode(Credentials { name:"Recover",password:secret }))).status == 200
     }
 }
 
@@ -1473,8 +1906,9 @@ test "encrypted sessions validate key, authenticity, expiry and revocation" {
         let old = seal_session(key,Claims { id: 1, expires: web_now() })?
         let other = std.enc.hex_decode_vec(nonce()?)?
         provide { CookieSessions(move key) } {
-            let raw = Sessions.issue(1)?
-            assert raw != Sessions.issue(1)?
+            let .Some(raw) = Sessions.issue(1,"test")? else { fail sql.Error.Internal }
+            let .Some(other_raw) = Sessions.issue(1,"test")? else { fail sql.Error.Internal }
+            assert raw != other_raw
             assert open_session(other,raw).is_none()
             assert Sessions.resolve(raw,false)?.is_some()
             assert Sessions.resolve(old,false)?.is_none()
@@ -1484,6 +1918,69 @@ test "encrypted sessions validate key, authenticity, expiry and revocation" {
             assert Sessions.resolve(raw,false)?.is_none()
         }
     }
+}
+
+test "cookie names and flags are scoped to the deployment" {
+    provide { LocalCookies } {
+        assert browser_cookie("rain_session","opaque",28800) == "rain_session=opaque; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"
+    }
+    provide { CookiePolicy(true,false) } {
+        assert browser_cookie("rain_session","opaque",28800) == "__Host-rain_session=opaque; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800; Secure"
+        assert browser_cookie("rain_csrf","seed",1800) == "__Host-rain_csrf=seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800; Secure"
+        assert browser_cookie("rain_session","",0) == "__Host-rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+    }
+    assert cookie_value("other=x; rain_session=A; other=A","rain_session") == "A"
+    assert cookie_value("rain_session=A; rain_session=B","rain_session").is_empty()
+    assert cookie_value("rain_session=; a=b; rain_session=C","rain_session").is_empty()
+}
+
+test "production rejects the development namespace for identity and guest CSRF" {
+    provide { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, CookiePolicy(true,false), PolicyTest } {
+        migrate()?
+        web_schema()?
+        let plain = test_session("Secure")?
+        let bound = "__Host-$plain"
+        assert as_user(plain,.Get,"/auth/me").status == 401
+        assert as_user(bound,.Get,"/auth/me").status == 200
+        assert as_user("$bound; $bound",.Get,"/auth/me").status == 401
+        let seed = fingerprint("test-guest")
+        let request = http.TestReq.new(.Post,"/auth/logout").header("Cookie","rain_csrf=$seed").header("X-CSRF-Token",csrf_token("",seed))
+        assert http.call_req(request).status == 403
+        let token = csrf_token(cookie_value(plain,"rain_session"),"")
+        let logout = http.TestReq.new(.Post,"/auth/logout").header("Cookie",bound).header("X-CSRF-Token",token)
+        let response = http.call_req(logout)
+        assert response.status == 204
+        assert response.header("Set-Cookie") == .Some("__Host-rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure")
+        assert as_user(bound,.Get,"/auth/me").status == 401
+    }
+}
+
+test "security fields are singletons before middleware and logout" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("One")?
+        let raw = cookie_value(cookie,"rain_session")
+        let token = csrf_token(raw,"")
+        let twice = http.TestReq.new(.Get,"/auth/me").header("Cookie",cookie).header("coOkie","another=value")
+        assert http.call_req(twice).status == 400
+        for field in ["Origin","Content-Type","X-CSRF-Token","X-Rain-Upload","Upload-Offset","X-Rain-Filename"] {
+            let req = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header(field,"value")
+            let res = http.call_req(req.header(std.text.lower(field),"value"))
+            assert res.status == 400
+            assert res.body_text()?.contains("ambiguous_headers")
+        }
+        let form = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+        assert http.call_req(form.body_text("_csrf=$token&_csrf=$token")).status == 403
+        let mixed = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+        assert http.call_req(mixed.header("X-CSRF-Token",token).body_text("_csrf=$token")).status == 403
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+    }
+}
+
+test "scalar form values reject repeated decoded names" {
+    assert form_value(http.Form.parse("hello=a&%68ello=b"),"hello").is_none()
+    assert form_value(http.Form.parse("hello=first&other=b"),"hello") == .Some("first")
 }
 
 test "unsafe requests require the current session CSRF token" {
@@ -1520,6 +2017,51 @@ test "flash is scoped to one session and consumed only by full page or visit" {
         let page = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",a).header("X-Inertia","true"))
         assert page.has_header("X-Inertia")
         assert page.body_text()?.contains(VIEW_VERSION)
+    }
+}
+
+test "response protections cover documents and errors and respect stricter application policies" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let page = http.call_req(http.TestReq.new(.Get,"/"))
+        assert page.header("Content-Security-Policy") == .Some(VIEW_POLICY)
+        assert VIEW_POLICY.contains("script-src 'self' 'sha256-")
+        assert VIEW_POLICY.contains("frame-ancestors 'none'")
+        assert !VIEW_POLICY.contains("unsafe-inline")
+        let error = http.call_req(http.TestReq.new(.Get,"/auth/me"))
+        assert error.status == 401
+        assert error.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+        assert error.header("X-Frame-Options") == .Some("DENY")
+        assert error.header("Cache-Control") == .Some("private, no-store")
+        assert error.header("X-Content-Type-Options") == .Some("nosniff")
+        let custom = http.Response.empty(200).with_content_type("text/html").with_header("Referrer-Policy","no-referrer").with_header("Content-Security-Policy","default-src 'none'")
+        let result = protect_response(move custom)
+        assert result.header("Content-Security-Policy") == .Some("default-src 'none'")
+        assert result.header("Referrer-Policy") == .Some("no-referrer")
+    }
+}
+
+test "revoked cookies cannot read a pending flash and receive new guest credentials" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Revoked")?
+        let raw = cookie_value(cookie,"rain_session")
+        set_flash(fingerprint("session/$raw"),"pending member flash")?
+        Sessions.revoke(raw)?
+        let page = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",cookie).header("X-Inertia","true"))
+        assert !page.body_text()?.contains("pending member flash")
+        let landing = as_user(cookie,.Get,"/")
+        let headers = landing.headers_all("Set-Cookie")
+        assert headers.len() == 2
+        assert headers[0].contains("Max-Age=0")
+        let seed = cookie_value(headers[1],"rain_csrf")
+        assert seed.len() == 64
+        let html = landing.body_text()?
+        assert !html.contains("pending member flash")
+        assert !html.contains(csrf_token(raw,""))
+        assert html.contains(csrf_token("",seed))
     }
 }
 

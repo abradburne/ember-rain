@@ -132,6 +132,7 @@ export async function uploadFile<T>(file: File, actions: {
 export const paths = {
   register: () => '/auth/register',
   login: () => '/auth/login',
+  recoverPassword: () => '/auth/recover',
   me: () => '/auth/me',
   logout: () => '/auth/logout',
   subscribe: (topic: LiveTopic | readonly LiveTopic[]) => '/live/' + liveTopics(topic),
@@ -164,6 +165,7 @@ export const paths = {
 export const api = {
   register: (body: { "name": string; "invitation"?: string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.register(), body),
   login: (body: { "name": string; "password": string }) => send<{ "id": number; "name": string }>('POST', paths.login(), body),
+  recoverPassword: (body: { "name": string; "code": string; "password": string }) => send<void>('POST', paths.recoverPassword(), body),
   me: () => send<{ "id": number; "name": string }>('GET', paths.me()),
   logout: () => send<void>('POST', paths.logout()),
   subscribe: (topic: LiveTopic | readonly LiveTopic[]) => new WebSocket(paths.subscribe(topic)),
