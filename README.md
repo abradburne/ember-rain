@@ -6,6 +6,8 @@ A local group chat app in [Rain](https://github.com/abradburne/rain) and Blood. 
 
 ## Start
 
+Preview checks with `rain verify --plan`. Use `rain verify` for a compact verdict after edits. An explicit path like `rain verify rain_client.ts` checks the generated runtime and web contract without running the test suite.
+
 Install Blood 0.0.22 and build Rain from its current main branch. From this checkout run
 
 ```sh
