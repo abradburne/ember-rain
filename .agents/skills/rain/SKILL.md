@@ -5,9 +5,9 @@ description: Develop Ember’s Rain routes, room policies, live updates, views, 
 
 # Locate the change
 
-- Start with `rain context`. Use `rain context model Message` for fields and preload helpers, `rain context route create_messages` for the actual client signature and session requirements. Use `rain inspect` and `rain routes` only for complete inventories.
+- Start with `rain context`. Use `rain context model Message` for fields, declared indexes and preload helpers, `rain context route create_messages` for the actual client signature and session requirements. Use `rain inspect` and `rain routes` only for complete inventories.
 - Review `rain runtime --check` for generated drift. Compare `rain entrypoint --source` with main.blood and review web_backfill. Check `rain status` for runtime.pending even when model pending is zero. Back up before `rain migrate`.
-- Resolve a failed check by code and next. On test failure run rerun_argv as a literal argument array. Use `rain test --json -k TEXT` for full details. Protect raw diagnostics. Scoped verification covers only the supplied paths.
+- Discover matching names with `rain test --list -k TEXT`. Resolve a failed check by code and next. On test failure run rerun_argv as a literal argument array. Use `rain test --json -k TEXT` for full details. Protect raw diagnostics. Scoped verification covers only the supplied paths.
 
 # Chat and access
 

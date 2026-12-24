@@ -38,6 +38,7 @@ rain context find message
 rain context route create_messages
 rain context model Message
 rain verify --plan web_app.blood
+rain test --list -k membership
 rain test --brief -k membership
 ```
 
