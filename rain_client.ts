@@ -2,10 +2,12 @@
 export class RainError extends Error {
   readonly status: number
   readonly data: unknown
-  constructor(status: number, data: unknown) {
+  readonly requestId: string | null
+  constructor(status: number, data: unknown, requestId: string | null = null) {
     super('Rain HTTP ' + status)
     this.status = status
     this.data = data
+    this.requestId = requestId
   }
 }
 
@@ -32,13 +34,14 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   }
   const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
     body: part ? body as Blob : file ?? (body === undefined ? undefined : JSON.stringify(body)) })
-  if (binary && result.status === 202) throw new RainError(202, 'Processing')
+  const requestId = result.headers.get('X-Request-ID')
+  if (binary && result.status === 202) throw new RainError(202, 'Processing', requestId)
   if (binary && result.ok) return await result.blob() as T
   const text = await result.text()
   let data: unknown
   try { data = text ? JSON.parse(text) : undefined }
-  catch { throw new RainError(result.status, text) }
-  if (!result.ok) throw new RainError(result.status, data)
+  catch { throw new RainError(result.status, text, requestId) }
+  if (!result.ok) throw new RainError(result.status, data, requestId)
   return data as T
 }
 

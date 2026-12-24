@@ -1,0 +1,19 @@
+namespace app
+
+test "replay sends a synthetic message and leaves the queue inside WebTests" {
+    provide { WebTests } {
+        let result = replay_request(ReplayCase {method:"POST",pattern:"/messages",status:201,stages:"CsrfPassed SignedIn PolicyPassed Handler Transaction Committed"})?
+        assert result.matched
+        assert Trace.snapshot().jobs.len() == 1
+        assert sql"SELECT count(*) FROM rain_jobs WHERE queue='chat'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM rain_events".scalar<i64>()? == 0
+    }
+}
+
+test "replay preserves CSRF rejection before enqueue" {
+    provide { WebTests } {
+        let result = replay_request(ReplayCase {method:"POST",pattern:"/messages",status:403,stages:"CsrfDenied"})?
+        assert result.matched
+        assert Trace.snapshot().jobs.is_empty()
+    }
+}

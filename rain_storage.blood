@@ -183,7 +183,7 @@ pub fn verify_upload(space: str, account: i64, scope: i64, token: str) -> Option
 
 // Call inside the transaction creating the parent. The ticket and GC reservation
 // are consumed only if the record, file metadata and application work all commit.
-pub fn attach(space: str, id: i64, file: PendingFile) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn attach(space: str, id: i64, file: PendingFile) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if space.is_empty() || id <= 0 { fail sql.Error.Usage }
     let token = file.token.clone()
     let now = job_clock()
@@ -195,7 +195,7 @@ pub fn attach(space: str, id: i64, file: PendingFile) needs { sql.Db, std.sys.Cl
         let _ = sql"INSERT INTO rain_objects(space,record_id,driver,object_key) VALUES($space,$id,$driver,$key)".exec()?
     }
     let _ = sql.exec("INSERT INTO rain_files(space,record_id,filename,byte_size,checksum,payload) VALUES(?,?,?,?,?,?)",[sql.text(space),sql.int(id),sql.text(file.filename),sql.int(file.size),sql.text(file.checksum),sql.bytes(file.source.payload.view_of())])?
-    if image_name(file.filename) { queue_variants(space,id,file.checksum,now)? }
+    if image_name(file.filename) { queue_variants(space,id,file.checksum,now)? } else { 0i64 }
 }
 
 @derive(sql.Row)
@@ -288,9 +288,9 @@ priv fn image_key(space: str, id: i64, checksum: str) -> str {
     std.enc.hex_32(std.crypto.sha256("$space/$id/$checksum"))
 }
 
-priv fn queue_variants(space: str, id: i64, checksum: str, now: i64) needs { sql.Db } fails { sql.Error } {
+priv fn queue_variants(space: str, id: i64, checksum: str, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let args = std.json.encode(VariantJob { space:space.clone(),id,checksum:checksum.clone() })
-    let _ = enqueue(JobSpec { queue:"images",worker:"rain.variants",args,key:image_key(space,id,checksum) },now)?
+    enqueue(JobSpec { queue:"images",worker:"rain.variants",args,key:image_key(space,id,checksum) },now)?
 }
 
 priv fn image_name(filename: str) -> bool {
@@ -329,7 +329,7 @@ pub fn image_variant(space: str, id: i64, kind: Variant) -> http.Response needs 
         let key = image_key(space,id,checksum)
         let state = sql"SELECT state FROM rain_jobs WHERE queue='images' AND worker='rain.variants' AND dedup=$key ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
         if state == "discarded" || state == "cancelled" { return http.Response.empty(503) }
-        if state.is_empty() || state == "completed" { queue_variants(space,id,checksum,job_clock())? }
+        if state.is_empty() || state == "completed" { let _ = queue_variants(space,id,checksum,job_clock())? }
         return http.Response.empty(202).with_header("Retry-After","1").with_header("Cache-Control","private, no-store")
     }
     if hit.is_empty() { return http.Response.empty(415) }

@@ -203,7 +203,7 @@ async function api(path,data,method='POST'){
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
-  if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status})
+  if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status,requestId:res.headers.get('X-Request-ID')})
   return value
 }
 const finder=$('#finder'),query=$('#query'),results=$('#results'),title=$('#resultTitle')
@@ -731,7 +731,7 @@ priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
   "info": {
     "title": "Ember",
-    "version": "0.2.0"
+    "version": "0.0.1"
   },
   "components": {
     "securitySchemes": {
@@ -2930,4 +2930,4 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "6a2e8a1b13f1af70d9e3943ede0f0ba92fdff6880401852e39f35ddf7a601d65"
+priv const VIEW_VERSION: str = "a3538a924c5220f69a89a6b8e8f2200578c801a825d5070239cb5d38ca067c1d"

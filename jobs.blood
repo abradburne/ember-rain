@@ -10,9 +10,10 @@ priv fn schedules() -> Vec<Schedule> {
 }
 
 // Enqueue only an internal identifier. Never copy the body or audience into a job.
-priv fn queue_message(post: Message) needs { sql.Db } fails { sql.Error } {
+priv fn queue_message(post: Message) needs { sql.Db, Trace } fails { sql.Error } {
     let args = std.json.encode(Bump { message_id:post.id })
-    let _ = enqueue(JobSpec { worker:"bump",queue:"chat",key:std.text.show(post.id),args },post.sent_at / 1000)?
+    let id = enqueue(JobSpec { worker:"bump",queue:"chat",key:std.text.show(post.id),args },post.sent_at / 1000)?
+    Trace.link(id)
 }
 
 priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {

@@ -15,6 +15,7 @@ priv fn storage_app(args: Vec<str>, dev: bool, production: bool) -> u8
             return run_app(args,dev,production)?
         }
     }
+    if args.len() == 1 && args[0] == "doctor" { return debug_error("Invalid RAIN_STORAGE or S3 configuration. Check rain content.") }
     std.sys.Stdio.eprintln("Invalid RAIN_STORAGE or S3 configuration. Check rain content.")
     1u8
 }

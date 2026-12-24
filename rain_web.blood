@@ -60,6 +60,7 @@ priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     activity_schema()?
     content_schema()?
+    debug_schema()?
 }
 
 /// Use a stable, positive, increasing event id within each topic.
@@ -545,14 +546,16 @@ pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","
 priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthenticated","Please sign in") }
 
 priv fn web_reply(req: http.Request, token: str) -> http.Response
-    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } fails { sql.Error }
+    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
-    if !csrf_valid(req,token) { return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
-    if web_before(req) is .Some(early) { return early }
+    if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
+    Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
+    if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return early }
     let route = req.route_id()
     if route == 900006 { return csrf_reply(req,token)? }
     if route == 900001 || route == 900002 {
-        if !Live.admit() { return http.Response.error_json(429,"rate_limit","Try again next minute") }
+        Trace.mark(.Authentication)
+        if !Live.admit() { Trace.mark(.RateLimited); return http.Response.error_json(429,"rate_limit","Try again next minute") }
         return authenticate(req, route == 900001)?
     }
     if route == 900003 {
@@ -562,9 +565,11 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
         return response.with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
     }
     let actor = Sessions.resolve(token)?
+    Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
     if route == 0 {
         let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
         if token.is_empty() && seed.len() != 64 { seed = nonce()? }
+        Trace.mark(.Page)
         let response = web_page(req,actor,csrf_field(req,seed))?
         if token.is_empty() { return response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800") }
         return response
@@ -572,17 +577,20 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     let .Some(user) = actor else { return unauthorized() }
     if route == 900004 { return http.Response.json(200,user) }
     if route == 1 { return http.Response.text(200, web_contract()).with_content_type("application/json") }
-    if !web_allowed(user,req)? { return forbidden() }
+    if !web_allowed(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
+    Trace.mark(.PolicyPassed)
+    Trace.mark(.Handler)
     web_action(user,req)?
 }
 
-priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } {
+priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
     let response = web_reply(req, token) catch {
-        sql.Error.UniqueViolation => http.Response.error_json(409,"unique","Already exists"),
-        sql.Error.ForeignKeyViolation => http.Response.error_json(409,"reference","Missing parent or dependent records"),
-        sql.Error.Constraint => http.Response.error_json(409,"constraint","Conflicting record"),
-        err => database_error(err),
+        sql.Error.UniqueViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"unique","Already exists") },
+        sql.Error.ForeignKeyViolation => { Trace.mark(.DatabaseError); http.Response.error_json(409,"reference","Missing parent or dependent records") },
+        sql.Error.Constraint => { Trace.mark(.DatabaseError); http.Response.error_json(409,"constraint","Conflicting record") },
+        err => { Trace.mark(.DatabaseError); database_error(err) },
     }
+    if response.status == 422 { Trace.mark(.Validation) }
     if form_request(req) && response.status >= 400 && response.status < 500 && (req.route_id() == 900001 || req.route_id() == 900002) && response.status != 403 {
         let message = match response.status { 409 => "Name already in use", 422 => "Check your name and password length", 429 => "Try again in a minute", _ => "Incorrect name or password" }
         set_flash(flash_key(req),message) ?? return response
@@ -748,11 +756,11 @@ priv fn observe(start: u64, route: u32, status: u16, request_id: str) needs { st
 }
 
 priv fn probe() -> http.Response needs { sql.Db } {
-    if (ready() ?? false) && (content_ready() ?? false) { return http.Response.text(200,"ready") }
+    if (ready() ?? false) && (content_ready() ?? false) && (debug_ready() ?? false) { return http.Response.text(200,"ready") }
     http.Response.text(503,"unavailable")
 }
 
-priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, std.sys.Stdio } {
+priv layer RainStream(expected: str, authority: str, production: bool, recording: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace, std.sys.Stdio } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -764,6 +772,7 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
     }
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
         let start = std.sys.Clock.now()
+        Trace.reset()
         serial.set(serial.get()+1)
         let n = serial.get()
         let request_id = "$start-$n"
@@ -773,11 +782,13 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
         let response = if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
+            Trace.mark(.OriginDenied)
             forbidden()
-        } else if http.unmatched_response(req) is .Some(error) { error }
+        } else if http.unmatched_response(req) is .Some(error) { Trace.mark(.Unmatched); error }
         else if route == 900007 { http.Response.text(200,"live") }
         else if route == 900008 { probe() }
         else if socket {
+            Trace.mark(.Upgrade)
             let raw = req.param(0) ?? ""
             let account = match Sessions.resolve(token) ?? .None {
                 .Some(actor) => actor.id,
@@ -788,6 +799,7 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
             if account > 0 && (watch.personal || watch.topic >= 0) && req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
                 && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
+                if recording { record_request(req,request_id,101,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
                 observe(start,route,101,request_id)
                 return .UpgradeDetach
             }
@@ -799,6 +811,9 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
             }
         }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
+        if recording && route != 900007 && route != 900008 {
+            record_request(req,request_id,response.status,(std.sys.Clock.now()-start)/1000) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") }
+        }
         observe(start,route,response.status,request_id)
         http.write_response(mut tx,response.with_header("X-Request-ID",request_id).with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
         .Respond
@@ -830,11 +845,12 @@ priv fn origin_host(origin: str) -> Option<str> {
     .Some(authority)
 }
 
-priv fn dev_jobs(now: i64) needs { Storage, sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+priv fn dev_jobs(now: i64, recording: bool) needs { Storage, sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     heartbeat("",now)?
     for _ in 0..8 {
         let report = run_one("",now)?
         if report.id == 0 { break }
+        if recording { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
         std.sys.Stdio.eprintln(std.json.encode(report))
     }
 }
@@ -868,8 +884,16 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
     fail SessionConfigError.Invalid
 }
 
-priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
-    provide { LiveHub, RainStream(origin,host,production) } {
+priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { std.sys.Env, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    if tracing(production) {
+        provide { Recorder } { serve_loop(dev,production,origin,host,true)? }
+    } else {
+        provide { NoTrace } { serve_loop(dev,production,origin,host,false)? }
+    }
+}
+
+priv fn serve_loop(dev: bool, production: bool, origin: str, host: str, recording: bool) needs { Trace, Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    provide { LiveHub, RainStream(origin,host,production,recording) } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,3000)?
         defer std.sys.Net.close_quiet(move listener)
@@ -886,7 +910,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) need
             Live.pump()
             if dev && job_clock() != last_tick {
                 last_tick = job_clock()
-                dev_jobs(last_tick) catch { err => std.sys.Stdio.eprintln(std.text.show(err)) }
+                dev_jobs(last_tick,recording) catch { err => std.sys.Stdio.eprintln(std.text.show(err)) }
             }
         }
     }
@@ -895,7 +919,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) need
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } {
+priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
@@ -905,7 +929,7 @@ priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys
     }
 }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, Recorder, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
     let id = signup(name,nonce()?,"fixture")?

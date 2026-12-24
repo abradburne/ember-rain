@@ -1,0 +1,13 @@
+namespace app
+
+// Build a self-DM in the disposable database. Never use real messages or members.
+priv fn replay_fixture(method: str, pattern: str, cookie: str, status: i64) -> str needs { http.App } fails { sql.Error } {
+    if !cookie.is_empty() && status != 403 && (pattern == "/messages" || pattern.starts_with("/rooms/{id}/") || pattern == "/chat/{id}") {
+        if as_user(cookie,.Post,"/directs",r#"{"user_ids":[]}"#).status != 200 { fail sql.Error.Internal }
+    }
+    if method == "GET" || method == "HEAD" { return "" }
+    if pattern == "/messages" && status != 422 { return r#"{"room_id":1,"body":"Synthetic message"}"# }
+    if pattern == "/directs" { return r#"{"user_ids":[]}"# }
+    if pattern == "/searches" { return r#"{"query":"synthetic"}"# }
+    "{}"
+}

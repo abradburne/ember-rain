@@ -277,7 +277,7 @@ priv fn direct(user: Principal, storage: str, ids: Vec<i64>) -> Room needs { sql
 
 priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid_input","Check the request fields") }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Storage, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Trace, Storage, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let .Some(route) = typed_route(req) else { return forbidden() }
     if route is .Op_thumbnailAttachment(id) { return image_variant("messages",id,.Thumbnail)? }
     if route is .Op_previewAttachment(id) { return image_variant("messages",id,.Preview)? }
@@ -337,12 +337,18 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
     }
     if route is .Op_resumeAttachment(id) {
         let input = std.json.decode_bytes<MultipartRequest>(req.body_bytes()) ?? return invalid_input()
+        Trace.mark(.UploadStart)
         let cursor = resume_upload("messages",user.id,id,input)? ?? return invalid_input()
         return http.Response.json(200,cursor)
     }
-    if route is .Op_appendAttachment(id) { return upload_part("messages",user.id,id,req)? }
+    if route is .Op_appendAttachment(id) {
+        let result = upload_part("messages",user.id,id,req)?
+        Trace.mark(if result.status == 200 { .PartAccepted } else { .PartRejected })
+        return result
+    }
     if route is .Op_beginAttachment(id) {
         let input = std.json.decode_bytes<UploadRequest>(req.body_bytes()) ?? return invalid_input()
+        Trace.mark(.UploadStart)
         let grant = begin_upload("messages",user.id,id,input)? ?? return invalid_input()
         return http.Response.json(200,grant)
     }
@@ -352,7 +358,12 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let input = if upload > 0 {
             let file = if route is .Op_completeAttachment(_) {
                 let receipt = std.json.decode_bytes<UploadReceipt>(req.body_bytes()) ?? return invalid_input()
-                verify_upload("messages",user.id,upload,receipt.token)? ?? return http.Response.error_json(422,"upload","Invalid, expired or incomplete upload")
+                let .Some(verified) = verify_upload("messages",user.id,upload,receipt.token)? else {
+                    Trace.mark(.UploadRejected)
+                    return http.Response.error_json(422,"upload","Invalid, expired or incomplete upload")
+                }
+                Trace.mark(.UploadVerified)
+                verified.clone()
             } else {
                 let filename = upload_name(req) ?? return http.Response.error_json(422,"upload","Send a non-empty file with a valid name up to 2 MiB")
                 prepare_file(filename,req.body_bytes())?
@@ -365,24 +376,29 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
             let room_id = std.num.parse_i64(http.Form.get_cloned(pairs,"room_id") ?? "") ?? return invalid_input()
             NewMessage { room_id, body: http.Form.get_cloned(pairs,"body") ?? "" }
         } else { std.json.decode_bytes<NewMessage>(req.body_bytes()) ?? return invalid_input() }
-        if !member(user.id,input.room_id)? { return forbidden() }
+        if !member(user.id,input.room_id)? { Trace.mark(.MembershipDenied); return forbidden() }
         let body = input.body.trim()
         let draft = DraftMessage { room_id: input.room_id, creator_id: user.id, body, sent_at: std.sys.Clock.wall().ns / 1000000 }
         let fields = draft.validate()
         if !fields.errors.is_empty() { return fields.response() }
         let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
         let members = roster(room.id)?
+        Trace.mark(.Transaction)
         let post = sql.tx_write(|mut tx: sql.Tx| -> Message {
             provide { sql.InTx(tx.id()) } {
                 if !member(user.id,room.id)? { fail sql.Error.Usage }
                 let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
-                if pending is .Some(file) { attach("messages",saved.id,file)? }
+                if pending is .Some(file) {
+                    Trace.mark(.Attachment)
+                    Trace.link(attach("messages",saved.id,file)?)
+                }
                 index_text("messages",saved.id,saved.body)?
                 deliver(saved,room,members,upload > 0)?
                 queue_message(saved)?
                 saved
             }
         })?
+        Trace.mark(.Committed)
         for m in members { if m.user_id != user.id { Live.notify(m.user_id) } }
         Live.publish(input.room_id)
         if form_request(req) {

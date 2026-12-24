@@ -1,0 +1,385 @@
+namespace app
+
+// Only closed labels and numeric job references cross the trace boundary.
+@derive(Copy, std.Show)
+pub enum Step {
+    OriginDenied, Unmatched, Upgrade, CsrfSkipped, CsrfDenied, CsrfPassed, MiddlewareDenied,
+    Authentication, RateLimited, Page, Anonymous, SignedIn, PolicyDenied, PolicyPassed,
+    Handler, DatabaseError, Validation, Transaction, Committed, MembershipDenied,
+    UploadStart, PartAccepted, PartRejected, UploadVerified, UploadRejected, Attachment,
+}
+
+@derive(std.Json)
+priv struct Checkpoint { step: str, elapsed_us: u64 }
+
+pub struct Trail { priv start: u64 = 0, priv marks: Vec<Checkpoint> = [], pub stages: str = "", pub jobs: Vec<i64> = [] }
+
+pub service Trace {
+    fn reset()
+    fn mark(step: Step)
+    fn link(job: i64)
+    fn snapshot() -> Trail
+}
+
+priv layer NoTrace: Trace {
+    fn reset() {}
+    fn mark(_step: Step) {}
+    fn link(_job: i64) {}
+    fn snapshot() -> Trail { Trail {} }
+}
+
+priv layer Recorder: Trace needs { std.sys.Clock } {
+    let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {})
+    fn reset() {
+        let start = std.sys.Clock.now()
+        trail.with { t => t.start = start; t.stages = ""; t.jobs.clear(); t.marks.clear() }
+    }
+    fn mark(step: Step) {
+        let now = std.sys.Clock.now()
+        trail.with { t =>
+            if t.stages.len() < 768 {
+                if !t.stages.is_empty() { t.stages.push(" ") }
+                let label = std.text.show(step).replace("Step.","")
+                t.stages.push(label)
+                t.marks.push(Checkpoint { step:label,elapsed_us:(now-t.start)/1000 })
+            }
+        }
+    }
+    fn link(job: i64) {
+        trail.with { t => if job > 0 && t.jobs.len() < 32 && !t.jobs.contains(job) { t.jobs.push(job) } }
+    }
+    fn snapshot() -> Trail { trail.with { t => Trail { start:t.start,marks:t.marks.clone(),stages:t.stages.clone(),jobs:t.jobs.clone() } } }
+}
+
+priv fn debug_schema() needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,event TEXT NOT NULL,request_id TEXT NOT NULL,method TEXT NOT NULL DEFAULT '',pattern TEXT NOT NULL DEFAULT '',route INTEGER NOT NULL DEFAULT 0,status INTEGER NOT NULL DEFAULT 0,duration_us INTEGER NOT NULL,stages TEXT NOT NULL,marks TEXT NOT NULL DEFAULT '[]',job_id INTEGER NOT NULL DEFAULT 0,attempt INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS rain_by_request ON rain_events(request_id,seq); CREATE TABLE IF NOT EXISTS rain_trace_jobs(seq INTEGER NOT NULL,job_id INTEGER NOT NULL,PRIMARY KEY(seq,job_id)); CREATE INDEX IF NOT EXISTS rain_by_job ON rain_trace_jobs(job_id)")?
+}
+
+priv fn tracing(production: bool) -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("RAIN_TRACE") ?? if production { "0" } else { "1" }
+    value == "1"
+}
+
+@derive(sql.Row,std.Json)
+priv struct Event {
+    seq: i64, at: i64, event: str, request_id: str, method: str, pattern: str, route: i64, status: i64,
+    duration_us: i64, stages: str, job_id: i64, attempt: i64,
+}
+
+priv fn trim_events(seq: i64) needs { sql.Db } fails { sql.Error } {
+    if seq%64 != 0 { return }
+    let cutoff = seq-2048
+    let _ = sql"DELETE FROM rain_trace_jobs WHERE seq<=$cutoff".exec()?
+    let _ = sql"DELETE FROM rain_events WHERE seq<=$cutoff".exec()?
+}
+
+priv fn record_request(req: http.Request, request_id: str, status: u16, elapsed: u64)
+    needs { sql.Db, Trace, std.sys.Clock } fails { sql.Error }
+{
+    let at = job_clock()
+    let route = req.route_id().to_i64()
+    let pattern: str = (req.route_pattern() ?? "").to_owned()
+    let method: str = http.method_name(req.method())
+    let code = status.to_i64()
+    let duration = elapsed.to_i64()
+    let trail = Trace.snapshot()
+    let stages = trail.stages.clone()
+    let marks = std.json.encode(trail.marks)
+    let seq = sql"INSERT INTO rain_events(at,event,request_id,method,pattern,route,status,duration_us,stages,marks) VALUES($at,'http.request',$request_id,$method,$pattern,$route,$code,$duration,$stages,$marks) RETURNING seq".scalar<i64>()?
+    if code < 400 {
+        for i in 0..trail.jobs.len() {
+            let job: i64 = trail.jobs[i]
+            let _ = sql"INSERT INTO rain_trace_jobs(seq,job_id) VALUES($seq,$job)".exec()?
+        }
+    }
+    trim_events(seq)?
+}
+
+priv fn record_attempt(report: RunReport) needs { sql.Db } fails { sql.Error } {
+    let id = report.id
+    if id <= 0 { return }
+    let at = report.at
+    let duration = report.duration_us.to_i64()
+    let attempt = report.attempt
+    let outcome = if report.completed { "Completed" } else { "Unsuccessful" }
+    let request = sql"SELECT e.request_id FROM rain_events e JOIN rain_trace_jobs l ON e.seq=l.seq WHERE l.job_id=$id ORDER BY e.seq DESC LIMIT 1".scalar_opt<str>()? ?? ""
+    let seq = sql"INSERT INTO rain_events(at,event,request_id,duration_us,stages,job_id,attempt) VALUES($at,'job.run',$request,$duration,$outcome,$id,$attempt) RETURNING seq".scalar<i64>()?
+    trim_events(seq)?
+}
+
+priv fn events_after(cursor: i64, trace: str, errors: bool, route: i64, ceiling: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let threshold = if errors { 400i64 } else { 0i64 }
+    sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE seq>$cursor AND seq<=$ceiling AND ($trace='' OR request_id=$trace OR job_id IN (SELECT l.job_id FROM rain_trace_jobs l JOIN rain_events e ON e.seq=l.seq WHERE e.request_id=$trace)) AND ($route<0 OR route=$route) AND (status>=$threshold OR stages='Unsuccessful') ORDER BY seq LIMIT 100".query_as<Event>()?
+}
+
+priv fn debug_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"error\":${std.json.encode(message)}}\n") ?? return 1u8
+    1u8
+}
+
+priv fn watch_events(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    let once = false
+    let errors = false
+    let trace = ""
+    let cursor = -1i64
+    let route = -1i64
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--once" { once = true; continue }
+        if flag == "--errors" { errors = true; continue }
+        if i >= args.len() { return debug_error("Missing filter value") }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--trace" && !value.is_empty() { trace = value; continue }
+        let n = std.num.parse_i64(value) ?? -1
+        if n < 0 { return debug_error("Expected a nonnegative integer") }
+        if flag == "--after" { cursor = n }
+        else if flag == "--route" { route = n }
+        else { return debug_error("Unknown watch filter") }
+    }
+    let ceiling = if once { sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>()? } else { std.i64.MAX }
+    if cursor < 0 {
+        cursor = if once || !trace.is_empty() { 0i64 } else { sql"SELECT coalesce(max(seq),0) FROM rain_events".scalar<i64>()? }
+    }
+    loop {
+        let batch = events_after(cursor,trace,errors,route,ceiling)?
+        for row in batch {
+            std.sys.Stdio.write_out("${std.json.encode(row)}\n") ?? return 1u8
+            cursor = row.seq
+        }
+        if batch.len() < 100 {
+            if once { return 0u8 }
+            std.sys.Clock.sleep(std.time.millis(400))
+        }
+    }
+}
+
+@derive(sql.Row,std.Json)
+priv struct LinkedJob { id: i64, queue: str, worker: str, state: str, attempt: i64, max_attempts: i64, run_at: i64 }
+
+priv fn hint(row: Event) -> str {
+    let s = row.stages.clone()
+    if s.contains("OriginDenied") { return "rain_web.blood RainStream: check Host and Origin against RAIN_ORIGIN" }
+    if s.contains("CsrfDenied") { return "rain_web.blood csrf_valid: fetch /auth/csrf with the same session before writing" }
+    if s.contains("MiddlewareDenied") { return "web_app.blood web_before: check request media type and middleware" }
+    if s.contains("Unmatched") { return "Check method and path with rain routes" }
+    if s.contains("DatabaseError") { return "Run rain doctor and inspect transaction constraints" }
+    if s.contains("Anonymous") && row.status == 401 { return "rain_web.blood Sessions.resolve: check sign-in and expiry" }
+    if s.contains("PolicyDenied") { return "web_app.blood web_allowed: check resource access and current membership" }
+    if s.contains("MembershipDenied") { return "web_app.blood web_action: verify current membership" }
+    if s.contains("PartRejected") || s.contains("UploadRejected") { return "Check the confirmed offset and expiry with rain storage explain" }
+    if row.status == 422 { return "Check web.json and models.blood validation" }
+    if row.status == 202 { return "Check the images queue with rain jobs health images" }
+    if row.status >= 400 { return "Inspect the last stage and web_app.blood" }
+    "Request completed. Check linked job states for asynchronous work"
+}
+
+priv fn explain(row: Event) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let seq = row.seq
+    let jobs = sql"SELECT j.id,j.queue,j.worker,j.state,j.attempt,j.max_attempts,j.run_at FROM rain_jobs j JOIN rain_trace_jobs l ON l.job_id=j.id WHERE l.seq=$seq ORDER BY j.id".query_as<LinkedJob>()?
+    let timeline = events_after(0,row.request_id,false,-1,std.i64.MAX)?
+    let truncated = timeline.len() == 100
+    let marks = sql"SELECT marks FROM rain_events WHERE seq=$seq".scalar<str>()?
+    let checkpoints = std.json.decode<Vec<Checkpoint>>(marks) ?? fail sql.Error.Usage
+    let operation = operation_name(row)
+    let source = request_source(row)
+    let next = hint(row)
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    0u8
+}
+
+priv fn unserved_jobs(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let lost = 0i64
+    for item in queue_metrics(now)? {
+        if item.due == 0 && item.expired == 0 { continue }
+        let queue = item.queue.clone()
+        let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE queue='' OR queue=$queue".scalar<i64>()?
+        if seen == 0 || seen < now-30 { lost += item.due+item.expired }
+    }
+    lost
+}
+
+priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let now = job_clock()
+    let database = database_name()
+    let driver = Storage.driver()
+    let recording = tracing(production)
+    let schema = (ready() ?? false) && (content_ready() ?? false)
+    let journal = debug_ready() ?? false
+    let lost = unserved_jobs(now) ?? -1
+    let discarded = sql"SELECT count(*) FROM rain_jobs WHERE state='discarded'".scalar<i64>() ?? -1
+    let cleanup = sql"SELECT count(*) FROM rain_gc WHERE due<=$now".scalar<i64>() ?? -1
+    let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
+    let session = store == "database" || (store == "cookie" && (std.enc.hex_decode_vec(std.sys.Env.var("RAIN_SESSION_KEY") ?? "") ?? []).len() == 32)
+    let origin = !production || origin_host(std.sys.Env.var("RAIN_ORIGIN") ?? "").is_some()
+    let ok = schema && journal && cleanup >= 0 && lost == 0 && discarded == 0 && session && origin
+    let next = if !schema || !journal || lost < 0 || discarded < 0 || cleanup < 0 { "Check rain status and migration history before running rain migrate" }
+        else if !session { "Check RAIN_SESSION_STORE and RAIN_SESSION_KEY" }
+        else if !origin { "Set RAIN_ORIGIN to the public HTTPS origin" }
+        else if lost > 0 { "Check rain jobs health and start a worker for the affected queues" }
+        else if discarded > 0 { "Review rain jobs list before retrying discarded jobs" }
+        else if cleanup > 0 { "Check rain storage explain and the cleanup schedule" }
+        else { "No immediate action" }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"schema_ready\":$schema,\"journal_ready\":$journal,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}
+
+@derive(std.Json)
+priv struct ReplayResult {
+    schema_version: i64 = 1, isolation: str = "sqlite-memory", synthetic: bool = true,
+    original: i64, actual: i64, matched: bool, status_match: bool, stage_match: bool, original_stages: str, stages: str,
+}
+
+// main closes the source database before providing the isolated WebTests layers.
+priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace, sql.Db, Sessions, std.sys.Random } fails { sql.Error } {
+    migrate()?
+    web_schema()?
+    let method: http.Method = match row.method {
+        "GET" => .Get, "POST" => .Post, "DELETE" => .Delete, "PUT" => .Put, "HEAD" => .Head,
+        _ => fail sql.Error.Usage,
+    }
+    let signed_in = row.stages.contains("SignedIn")
+    let cookie = if signed_in { test_session("Replay")? } else { "" }
+    let body = replay_fixture(row.method,row.pattern,cookie,row.status)?
+    let path = row.pattern.replace("{id}","1")
+    let req = http.TestReq.new(method,path)
+    if signed_in { req = req.header("Cookie",cookie) }
+    if method != .Get && method != .Head && !row.stages.contains("CsrfDenied") {
+        let seed = fingerprint("synthetic replay")
+        if !signed_in { req = req.header("Cookie","rain_csrf=$seed") }
+        req = req.header("X-CSRF-Token",csrf_token(cookie_value(cookie,"rain_session"),seed))
+    }
+    if !body.is_empty() {
+        let content = if row.stages.contains("MiddlewareDenied") { "text/plain" } else { "application/json" }
+        req = req.header("Content-Type",content).body_text(body)
+    }
+    Trace.reset()
+    let res = http.call_req(req)
+    let actual = res.status.to_i64()
+    let stages = Trace.snapshot().stages
+    let status_match = row.status == actual
+    let stage_match = row.stages == stages
+    ReplayResult { original:row.status,actual,matched:status_match && stage_match,status_match,stage_match,original_stages:row.stages.clone(),stages }
+}
+
+priv fn debug_command(name: str) -> bool {
+    name == "doctor" || name == "explain" || name == "watch" || name == "replay"
+}
+
+priv fn debug_run(args: Vec<str>, production: bool) -> u8
+    needs { sql.Db, Storage, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { sql.Error }
+{
+    let command = args[0].clone()
+    if command == "doctor" && args.len() == 1 { return doctor(production) }
+    if command == "watch" { return watch_events(args)? }
+    if args.len() != 2 || command == "doctor" { return debug_error("Expected explain or replay followed by a request ID") }
+    let .Some(row) = find_trace(args[1])? else { return debug_error("Request not retained. Check rain doctor and rain watch --once") }
+    explain(row)?
+}
+
+priv fn find_trace(id: str) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq,at,event,request_id,method,pattern,route,status,duration_us,stages,job_id,attempt FROM rain_events WHERE request_id=$id AND event='http.request' ORDER BY seq DESC LIMIT 1".query_opt<Event>()?
+}
+
+priv fn replay_result(row: Event, emit_test: bool) -> u8 needs { http.App, Trace, sql.Db, Sessions, std.sys.Random, std.sys.Stdio } {
+    if row.pattern.is_empty() || row.route == 900005 || row.route == 900007 || row.route == 900008 || row.stages.contains("OriginDenied") {
+        return debug_error("Replay supports matched application routes after origin checks")
+    }
+    let input = replay_case(row)
+    if emit_test { return emit_replay(input) }
+    let result = replay_request(input) ?? return debug_error("Synthetic fixture failed. Check debug.blood")
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 1u8
+    if result.matched { 0u8 } else { 2u8 }
+}
+
+priv fn operation_name(row: Event) -> str {
+    let doc = std.json.Doc.parse(web_contract()) ?? return ""
+    let .Some(paths) = doc.root().get("paths") else { return "" }
+    let .Some(path) = paths.get(row.pattern) else { return "" }
+    let .Some(op) = path.get(std.text.lower(row.method)) else { return "" }
+    let .Some(name) = op.get("operationId") else { return "" }
+    name.as_str() ?? ""
+}
+
+priv fn request_source(row: Event) -> str {
+    let s = row.stages.clone()
+    if s.contains("OriginDenied") || s.contains("Upgrade") { return "rain_web.blood RainStream" }
+    if s.contains("Unmatched") { return "web.json" }
+    if s.contains("CsrfDenied") { return "rain_web.blood csrf_valid" }
+    if s.contains("MiddlewareDenied") { return "web_app.blood web_before" }
+    if s.contains("Authentication") { return "rain_web.blood authenticate" }
+    if s.contains("PolicyDenied") { return "web_app.blood web_allowed" }
+    if s.contains("Page") { return "web_app.blood web_page" }
+    if s.contains("Handler") { return "web_app.blood web_action" }
+    "rain_web.blood web_reply"
+}
+
+@derive(std.Json)
+priv struct ReplayCase { method: str, pattern: str, status: i64, stages: str }
+
+priv fn replay_case(row: Event) -> ReplayCase {
+    ReplayCase { method:row.method.clone(),pattern:row.pattern.clone(),status:row.status,stages:row.stages.clone() }
+}
+
+priv fn emit_replay(input: ReplayCase) -> u8 needs { std.sys.Stdio } {
+    let fixture = std.json.encode(input)
+    if fixture.contains("\"#####") { return debug_error("Unexpected fixture delimiter") }
+    let hash = std.enc.hex_32(std.crypto.sha256(fixture))
+    let name = hash[0..12].clone()
+    let code = "namespace app\n\ntest \"synthetic request $name\" {\n    provide { WebTests } {\n        let input = std.json.decode<ReplayCase>(r#####\"${fixture}\"#####)?\n        let result = replay_request(input)?\n        assert result.status_match\n        assert result.stage_match\n    }\n}\n"
+    std.sys.Stdio.write_out(code) ?? return 1u8
+    0u8
+}
+
+priv fn debug_ready() -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT count(*) FROM rain_sessions s JOIN rain_accounts a ON a.id=s.account_id WHERE 1=0".scalar<i64>()?
+    let _ = sql"SELECT seq,request_id,marks FROM rain_events WHERE 1=0".query_as<EventMarker>()?
+    let _ = sql"SELECT count(*) FROM rain_trace_jobs WHERE 1=0".scalar<i64>()?
+    true
+}
+
+@derive(sql.Row)
+priv struct EventMarker { seq: i64, request_id: str, marks: str }
+
+test "trace links are bounded, unique and local to a request" {
+    provide { WebTests } {
+        Trace.reset()
+        Trace.mark(.PolicyPassed)
+        Trace.link(0)
+        Trace.link(1)
+        for i in 1..50 { Trace.link(i.to_i64()) }
+        let trail = Trace.snapshot()
+        assert trail.stages == "PolicyPassed"
+        assert trail.jobs.len() == 32
+        assert trail.jobs[31] == 32
+        Trace.reset()
+        assert Trace.snapshot().jobs.is_empty()
+        assert Trace.snapshot().stages.is_empty()
+    }
+}
+
+test "journal links early job attempts and expires old references" {
+    provide { WebTests } {
+        debug_schema()?
+        let _ = sql"INSERT INTO rain_events(at,event,request_id,duration_us,stages,job_id) VALUES(1,'job.run','',3,'Unsuccessful',8),(2,'http.request','abc',4,'Handler',0),(3,'http.request','other',5,'Handler',0)".exec()?
+        let _ = sql"INSERT INTO rain_trace_jobs(seq,job_id) VALUES(2,8)".exec()?
+        assert events_after(0,"abc",false,-1,3)?.len() == 2
+        assert events_after(0,"abc",true,-1,3)?.len() == 1
+        assert events_after(1,"",false,-1,2)?.len() == 1
+        assert events_after(0,"",false,5,3)?.is_empty()
+        trim_events(2112)?
+        assert find_trace("abc")?.is_none()
+        assert sql"SELECT count(*) FROM rain_trace_jobs".scalar<i64>()? == 0
+    }
+}
+
+test "replay detects a different decision path even with the same status" {
+    provide { WebTests } {
+        let result = replay_request(ReplayCase {method:"GET",pattern:"/auth/me",status:401,stages:"Handler"})?
+        assert result.status_match
+        assert !result.stage_match
+        assert !result.matched
+    }
+}

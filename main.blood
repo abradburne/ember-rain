@@ -31,11 +31,12 @@ priv fn database_error(_err: sql.Error) -> http.Response {
 
 priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { Storage, sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !args.is_empty() && args[0] == "storage" { return storage_command(args)? }
+    if !args.is_empty() && debug_command(args[0]) { return debug_run(args,production)? }
     if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()?; seed_search()? }
     let before = applied_count()?
     let total = migrations().len()
     let database = database_name()
-    if args.len() == 1 && args[0] == "ready" { return readiness(content_ready() ?? false)? }
+    if args.len() == 1 && args[0] == "ready" { return readiness((content_ready() ?? false) && (debug_ready() ?? false))? }
     if args.len() == 1 && args[0] == "metrics" { return metrics()? }
     if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
         if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()?; seed_search()? }
@@ -75,17 +76,34 @@ pub fn main() -> u8 {
         let url = std.sys.Env.var("RAIN_DATABASE_URL")
         if url is .Some(value) {
             if std.sys.Env.var("RAIN_DB").is_some() || value.contains("#") || (!value.starts_with("postgres://") && !value.starts_with("postgresql://")) || (production && (value.split("?").len() != 2 || !value.ends_with("?sslmode=verify-full"))) {
-                std.sys.Stdio.eprintln("Set only RAIN_DATABASE_URL for PostgreSQL. Production requires ?sslmode=verify-full.")
+                if args.len() == 1 && args[0] == "doctor" { std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"error\":\"Set only RAIN_DATABASE_URL for PostgreSQL. Production requires ?sslmode=verify-full.\"}\n") ?? return 1u8 }
+                else { std.sys.Stdio.eprintln("Set only RAIN_DATABASE_URL for PostgreSQL. Production requires ?sslmode=verify-full.") }
                 return 1u8
             }
         }
         if (env != "development" && !production) || path.is_empty() || (production && (dev || (url.is_none() && !path.starts_with("/")))) {
-            std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires PostgreSQL or an absolute RAIN_DB and separate serve and jobs worker processes.")
+            if args.len() == 1 && args[0] == "doctor" { std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":false,\"error\":\"Set RAIN_ENV to development or production. Production requires PostgreSQL or an absolute RAIN_DB and separate serve and jobs worker processes.\"}\n") ?? return 1u8 }
+            else { std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires PostgreSQL or an absolute RAIN_DB and separate serve and jobs worker processes.") }
             return 1u8
         }
-        if !args.is_empty() && args[0] != "jobs" && args[0] != "storage" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status" && args[0] != "ready" && args[0] != "metrics")) {
+        if !args.is_empty() && !debug_command(args[0]) && args[0] != "jobs" && args[0] != "storage" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status" && args[0] != "ready" && args[0] != "metrics")) {
             std.sys.Stdio.eprintln("Expected dev, serve, status, ready, metrics, migrate or jobs")
             return 1u8
+        }
+        if !args.is_empty() && args[0] == "replay" {
+            let emit_test = args.len() == 3 && args[2] == "--test"
+            if args.len() != 2 && !emit_test { return debug_error("Expected replay REQUEST_ID [--test]") }
+            let source = try {
+                if url is .Some(value) {
+                    let pool = sql.pg.Pool.open_url(value)?
+                    defer pool.close()
+                    provide { sql.pg.Pooled(pool) } { find_trace(args[1])? }
+                } else {
+                    provide { sql.sqlite.Open(path, .{}) } { find_trace(args[1])? }
+                }
+            } catch { _err => { std.sys.Stdio.eprintln("rain.replay journal read failed"); return debug_error("Could not read request journal. Run rain doctor") } }
+            let .Some(row) = source else { return debug_error("Request not retained. Check rain watch --once") }
+            return try { provide { WebTests } { replay_result(row,emit_test) } } catch { _err => { std.sys.Stdio.eprintln("rain.replay test adapter failed"); debug_error("Could not start isolated replay") } }
         }
         let code: u8 = try {
             if url is .Some(value) {

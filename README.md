@@ -112,3 +112,17 @@ export function sendFile(room: number, file: File) {
   })
 }
 ```
+
+## Why did a message fail?
+
+Run `rain doctor` and `rain watch --errors`, then reproduce the failure locally. Copy the response’s X-Request-ID into `id` and run the following commands.
+
+```sh
+rain explain "$id"
+rain watch --trace "$id" --once
+rain replay "$id"
+```
+
+A CSRF rejection happens before room policy. An accepted message should reach Committed and link to a chat job. Follow an attachment with `rain storage explain` and `rain jobs health images`. See [Rain debugging](https://github.com/abradburne/rain/blob/main/DEBUGGING.md) for recording and retention.
+
+Ember’s debug.blood seeds a disposable self-DM for synthetic message requests. Replay compares status and decisions in SQLite memory. It cannot reproduce real messages, multipart data or an arbitrary room’s history. Edit the fixture for those cases. Run `blood test debug_tests.blood` to check queue isolation and CSRF rejection.

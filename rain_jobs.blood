@@ -189,7 +189,7 @@ priv fn modify_job(id: i64, action: str, now: i64) -> bool needs { sql.Db } fail
 
 priv fn job_clock() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
 
-priv fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+priv fn jobs_command(args: Vec<str>) -> u8 needs { std.sys.Env, Storage, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let action = if args.len() >= 2 { args[1].clone() } else { "status" }
     let value = if args.len() == 3 { args[2].clone() } else { "" }
     let now = job_clock()
@@ -216,7 +216,9 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.Cloc
         if !modify_job(id,action,now)? { fail sql.Error.Usage }
         result = "{\"ok\":true,\"id\":$id}"
     } else if action == "run" {
-        result = std.json.encode(run_one(value,now)?)
+        let report = run_one(value,now)?
+        if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
+        result = std.json.encode(report)
     } else if action == "tick" {
         let queued = 0i64
         for item in schedules() {
@@ -229,6 +231,7 @@ priv fn jobs_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.Cloc
             let at = job_clock()
             if at != last { heartbeat(value,at)?; last = at }
             let report = run_one(value,at)?
+            if report.id > 0 && tracing((std.sys.Env.var("RAIN_ENV") ?? "") == "production") { record_attempt(report) catch { _err => std.sys.Stdio.eprintln("rain.trace write failed") } }
             if report.id == 0 { std.sys.Clock.sleep(std.time.millis(500)) }
             else { std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8 }
         }
