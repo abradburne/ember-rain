@@ -130,3 +130,18 @@ test "preferences survive edits and revocation erases pending activity" {
         assert a.unread == 0 && a.preference == "mentions"
     }
 }
+
+test "typed routes reject invalid IDs and validation collects field errors" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Owner")?
+        let bad = as_user(cookie,.Post,"/rooms",r#"{"name":" ","visibility":"everyone"}"#)
+        assert bad.status == 422
+        assert bad.body_text()?.contains("too_short")
+        assert bad.body_text()?.contains("invalid_choice")
+        assert as_user(cookie,.Get,"/rooms/abc/messages").status == 403
+        assert as_user(cookie,.Get,"/rooms/0/messages").status == 403
+        assert list_rooms()?.is_empty()
+    }
+}

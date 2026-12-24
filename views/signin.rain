@@ -15,7 +15,8 @@ document.querySelector('form').onsubmit=async e=>{
   const form=e.target, error=form.querySelector('p')
   error.textContent=''
   try{
-    const r=await fetch('/auth/'+e.submitter.value,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))})
+    const csrf=(await (await fetch('/auth/csrf',{cache:'no-store'})).json()).token
+    const r=await fetch('/auth/'+e.submitter.value,{method:'POST',headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))})
     if(r.ok)location.replace('/')
     else error.textContent=(await r.json()).message||'Please try again'
   }catch{error.textContent='Unable to sign in'}

@@ -51,6 +51,7 @@ pub fn main() -> u8 {
                                 std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
                                 return 1u8
                             },
+                            SessionConfigError.Invalid => return 1u8,
                             conflict => {
                                 std.sys.Stdio.eprintln("Rain • ${std.text.show(conflict)}")
                                 return 1u8

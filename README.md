@@ -46,3 +46,9 @@ The sidebar counts unread messages. Orange badges, the notification list and the
 - PUT /rooms/{id}/read with `{"message_id":42}` acknowledges through a message in that conversation. Sending an older ID is safe. GET requests have no read side effects.
 - PUT /rooms/{id}/involvement with `{"preference":"mentions"}` affects future messages. Allowed values are everything, mentions and nothing.
 - Refetch on /live/me changes and reconnect. Use same-origin cookies. Never send a recipient identity for read state. Removing a member clears their pending state and preferences.
+
+## Web clients and sessions
+
+Run `rain migrate` to install runtime tables, including cookie revocations. The default SQLite session provider needs no secret. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and revocation list in SQLite. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
+
+Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The browser UI and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in and logout. Use the same cookies throughout and refresh the token after authentication changes. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.

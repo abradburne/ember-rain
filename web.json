@@ -120,15 +120,78 @@
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/auth/login": {
@@ -159,15 +222,78 @@
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/auth/me": {
@@ -175,7 +301,26 @@
         "operationId": "me",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -197,9 +342,53 @@
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/live/{topic}": {
@@ -242,7 +431,29 @@
         "operationId": "list_users",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -331,10 +542,54 @@
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
-        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts."
+        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts.",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/messages": {
@@ -364,15 +619,90 @@
         },
         "responses": {
           "201": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "room_id": {
+                      "type": "integer"
+                    },
+                    "creator_id": {
+                      "type": "integer"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "sent_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "room_id",
+                    "creator_id",
+                    "body",
+                    "sent_at"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/rooms/{id}/memberships": {
@@ -380,7 +710,33 @@
         "operationId": "room_memberships",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "user_id": {
+                        "type": "integer"
+                      },
+                      "room_id": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "user_id",
+                      "room_id"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -406,7 +762,41 @@
         "operationId": "room_messages",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "room_id": {
+                        "type": "integer"
+                      },
+                      "creator_id": {
+                        "type": "integer"
+                      },
+                      "body": {
+                        "type": "string"
+                      },
+                      "sent_at": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "room_id",
+                      "creator_id",
+                      "body",
+                      "sent_at"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -477,7 +867,40 @@
             }
           },
           "403": {
-            "description": "Not the creator, not a member, or a fixed conversation"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "description": "Creator only. Replace the selected audience and name. Opening a room exposes all history to everyone. Directs cannot be revised.",
@@ -489,6 +912,15 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ]
       }
@@ -535,13 +967,57 @@
           "401": {
             "description": "Sign in required"
           },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
           "409": {
             "description": "Unknown participant"
           },
           "422": {
-            "description": "Invalid selection"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/notifications": {
@@ -570,7 +1046,8 @@
           "401": {
             "description": "Sign in required"
           }
-        }
+        },
+        "x-rain-route": true
       }
     },
     "/rooms/{id}/read": {
@@ -586,6 +1063,15 @@
               "type": "integer",
               "minimum": 1
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ],
         "requestBody": {
@@ -622,12 +1108,43 @@
             "description": "Sign in required"
           },
           "403": {
-            "description": "Membership required"
+            "description": "Origin, CSRF or authorization denied"
           },
           "422": {
-            "description": "Invalid input"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "x-rain-route": true
       }
     },
     "/rooms/{id}/involvement": {
@@ -643,6 +1160,15 @@
               "type": "integer",
               "minimum": 1
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ],
         "requestBody": {
@@ -682,10 +1208,67 @@
             "description": "Sign in required"
           },
           "403": {
-            "description": "Membership required"
+            "description": "Origin, CSRF or authorization denied"
           },
           "422": {
-            "description": "Invalid input"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-rain-route": true
+      }
+    },
+    "/auth/csrf": {
+      "get": {
+        "operationId": "csrf",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Token for the current browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token"
+                  ]
+                }
+              }
+            }
           }
         }
       }

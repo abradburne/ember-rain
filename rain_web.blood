@@ -56,6 +56,7 @@ priv struct CredentialRow {
 
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
     activity_schema()?
 }
 
@@ -148,21 +149,137 @@ priv fn password_hash(password: str, salt: str) -> str fails { sql.Error } {
     std.enc.hex_str(digest)
 }
 
-priv fn session_key(req: http.Request) -> str {
-    let cookie = req.header("cookie") ?? ""
-    for part in cookie.split(";") {
+priv fn cookie_value(header: str, name: str) -> str {
+    let prefix = "$name="
+    for part in header.split(";") {
         let item = part.trim()
-        if item.starts_with("rain_session=") && item.len() == 77 {
-            return std.enc.hex_32(std.crypto.sha256(item[13..]))
-        }
+        if item.starts_with(prefix) && item.len() <= 2048 { return item[prefix.len()..].clone() }
     }
     ""
 }
 
-priv fn principal(token: str) -> Option<Principal> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if token.is_empty() { return .None }
-    let now = web_now()
-    sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id WHERE s.token=$token AND s.expires>$now".query_opt<Principal>()?
+priv fn session_key(req: http.Request) -> str {
+    cookie_value(req.header("cookie") ?? "", "rain_session")
+}
+
+priv fn fingerprint(raw: str) -> str { std.enc.hex_32(std.crypto.sha256(raw)) }
+
+pub service Sessions {
+    fn issue(id: i64) -> str fails { sql.Error }
+    fn resolve(raw: str) -> Option<Principal> fails { sql.Error }
+    fn revoke(raw: str) fails { sql.Error }
+}
+
+priv layer DatabaseSessions: Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn issue(id: i64) -> str fails { sql.Error } {
+        let raw = nonce()?
+        let token = fingerprint(raw)
+        let now = web_now()
+        let expires = now + 28800
+        let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now".exec()?
+        let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+        raw
+    }
+    fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
+        if raw.len() != 64 { return .None }
+        let token = fingerprint(raw)
+        let now = web_now()
+        sql"SELECT a.id AS id, a.name AS name FROM rain_accounts a JOIN rain_sessions s ON a.id=s.account_id WHERE s.token=$token AND s.expires>$now".query_opt<Principal>()?
+    }
+    fn revoke(raw: str) fails { sql.Error } {
+        let token = fingerprint(raw)
+        let _ = sql"DELETE FROM rain_sessions WHERE token=$token".exec()?
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct Claims { id: i64, expires: i64 }
+
+priv const COOKIE_CONTEXT: str = "rain/session/v1"
+
+priv fn seal_session(key: [u8], claims: Claims) -> str needs { std.sys.Random } fails { sql.Error } {
+    if key.len != 32 { fail sql.Error.Usage }
+    let iv = std.sys.Random.bytes(12) ?? fail sql.Error.Internal
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key,iv,COOKIE_CONTEXT,std.json.encode(claims),mut out) ?? fail sql.Error.Internal
+    "v1.${std.enc.hex_str(iv)}${std.enc.hex_str(out.view_of())}"
+}
+
+priv fn open_session(key: [u8], raw: str) -> Option<Claims> {
+    if key.len != 32 || !raw.starts_with("v1.") || raw.len() < 61 || raw.len() > 512 { return .None }
+    let bytes = std.enc.hex_decode_vec(raw[3..]) ?? return .None
+    if std.enc.hex_str(bytes) != raw[3..] { return .None }
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key,bytes.slice(0,12),COOKIE_CONTEXT,bytes.slice(12,bytes.len()),mut plain) ?? return .None
+    let claims = std.json.decode_bytes<Claims>(plain.view_of()) ?? return .None
+    .Some(claims)
+}
+
+priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn issue(id: i64) -> str fails { sql.Error } {
+        let now = web_now()
+        let _ = sql"DELETE FROM rain_revocations WHERE expires <= $now".exec()?
+        seal_session(key, Claims { id, expires: now + 28800 })?
+    }
+    fn resolve(raw: str) -> Option<Principal> fails { sql.Error } {
+        let .Some(c) = open_session(key,raw) else { return .None }
+        if c.expires <= web_now() { return .None }
+        let token = fingerprint(raw)
+        let id = c.id
+        sql"SELECT id,name FROM rain_accounts WHERE id=$id AND NOT EXISTS (SELECT 1 FROM rain_revocations WHERE token=$token)".query_opt<Principal>()?
+    }
+    fn revoke(raw: str) fails { sql.Error } {
+        if open_session(key,raw) is .Some(c) {
+            let token = fingerprint(raw)
+            let expires = c.expires
+            let _ = sql"INSERT OR IGNORE INTO rain_revocations(token,expires) VALUES($token,$expires)".exec()?
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct CsrfToken { token: str }
+
+priv fn csrf_token(raw: str, seed: str) -> str {
+    if !raw.is_empty() { return fingerprint("rain/csrf/session/$raw") }
+    if seed.len() == 64 { return fingerprint("rain/csrf/guest/$seed") }
+    ""
+}
+
+priv fn csrf_reply(raw: str) -> http.Response needs { std.sys.Random } fails { sql.Error } {
+    let seed = if raw.is_empty() { nonce()? } else { "" }
+    let response = http.Response.json(200,CsrfToken { token: csrf_token(raw,seed) })
+    if !raw.is_empty() { return response }
+    response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800")
+}
+
+priv fn csrf_valid(req: http.Request, raw: str) -> bool {
+    if req.method() == .Get || req.method() == .Head { return true }
+    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+    let expected = csrf_token(raw,seed)
+    !expected.is_empty() && std.crypto.ct_eq(expected,req.header("x-csrf-token") ?? "")
+}
+
+@derive(std.Json)
+pub struct FieldError { pub field: str, pub code: str }
+
+@derive(std.Json)
+pub struct Validation { pub errors: Vec<FieldError> = [] }
+
+pub fn Validation.require(mut v: Validation, field: str, valid: bool, code: str) {
+    if !valid { v.errors.push(FieldError { field: field.clone(), code: code.clone() }) }
+}
+
+pub fn Validation.length(mut v: Validation, field: str, value: str, min: u64, max: u64) {
+    if value.len() < min { v.require(field,false,"too_short") }
+    if value.len() > max { v.require(field,false,"too_long") }
+}
+
+@derive(std.Json)
+priv struct InvalidFields { code: str, message: str, errors: Vec<FieldError> }
+
+pub fn Validation.response(v: Validation) -> http.Response {
+    http.Response.json(422,InvalidFields { code: "validation", message: "Check the request fields", errors: v.errors.clone() })
 }
 
 priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -173,13 +290,14 @@ priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails 
 }
 
 priv fn authenticate(req: http.Request, register: bool) -> http.Response
-    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
+    needs { Sessions, Live, sql.Db, std.sys.Random } fails { sql.Error }
 {
     let c = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return http.Response.error_json(400,"credentials","Expected name and password")
     let name = c.name.trim()
-    if name.is_empty() || name.len() > 48 || c.password.len() < 12 || c.password.len() > 256 {
-        return http.Response.error_json(422,"credentials","Use a name up to 48 bytes and a password of 12–256 bytes")
-    }
+    let fields = Validation {}
+    fields.length("name",name,1,48)
+    fields.length("password",c.password,12,256)
+    if !fields.errors.is_empty() { return fields.response() }
     let id: i64 = 0
     if register {
         let salt = nonce()?
@@ -196,13 +314,9 @@ priv fn authenticate(req: http.Request, register: bool) -> http.Response
         }
         id = candidate.id
     }
-    let raw = nonce()?
-    let token = std.enc.hex_32(std.crypto.sha256(raw))
-    let now = web_now()
-    let expires = now + 28800
     let previous = session_key(req)
-    let _ = sql"DELETE FROM rain_sessions WHERE expires <= $now OR token=$previous".exec()?
-    let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+    if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
+    let raw = Sessions.issue(id)?
     http.Response.json(200, Principal { id, name }).with_header("Set-Cookie","rain_session=$raw; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800")
 }
 
@@ -210,19 +324,22 @@ pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","
 priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthenticated","Please sign in") }
 
 priv fn web_reply(req: http.Request, token: str) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Live } fails { sql.Error }
+    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } fails { sql.Error }
 {
+    if !csrf_valid(req,token) { return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
+    if web_before(req) is .Some(early) { return early }
     let route = req.route_id()
+    if route == 900006 { return csrf_reply(token)? }
     if route == 900001 || route == 900002 {
         if !Live.admit() { return http.Response.error_json(429,"rate_limit","Try again next minute") }
         return authenticate(req, route == 900001)?
     }
     if route == 900003 {
-        let _ = sql"DELETE FROM rain_sessions WHERE token=$token".exec()?
+        Sessions.revoke(token)?
         Live.revoke(token)
         return http.Response.empty(204).with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
     }
-    let actor = principal(token)?
+    let actor = Sessions.resolve(token)?
     if route == 0 { return http.Response.html(200, http.SafeHtml.raw_trusted(web_page(actor))) }
     let .Some(user) = actor else { return unauthorized() }
     if route == 900004 { return http.Response.json(200,user) }
@@ -231,13 +348,14 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     web_action(user,req)?
 }
 
-priv fn guarded(req: http.Request, token: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Live } {
-    web_reply(req, token) catch {
+priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+    let response = web_reply(req, token) catch {
         sql.Error.UniqueViolation => http.Response.error_json(409,"unique","Already exists"),
         sql.Error.ForeignKeyViolation => http.Response.error_json(409,"reference","Missing parent or dependent records"),
         sql.Error.Constraint => http.Response.error_json(409,"constraint","Conflicting record"),
         err => database_error(err),
     }
+    web_after(req,move response)
 }
 
 priv struct Watch {
@@ -267,13 +385,13 @@ pub service Live {
     fn pump()
 }
 
-priv fn subscribed(w: Watch) -> bool needs { sql.Db, std.sys.Clock } {
-    let .Some(user) = principal(w.token) ?? return false else { return false }
+priv fn subscribed(w: Watch) -> bool needs { Sessions, sql.Db } {
+    let .Some(user) = Sessions.resolve(w.token) ?? return false else { return false }
     if user.id != w.account { return false }
     w.personal || (web_subscribe(user, w.topic) ?? false)
 }
 
-priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { std.sys.Net, std.sys.Clock, sql.Db } {
+priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { Sessions, std.sys.Net, sql.Db } {
     if p.dirty || now - p.checked >= 5000 {
         if !subscribed(p.watch) { return false }
         p.checked = now
@@ -322,7 +440,7 @@ priv fn close_all(move hub: std.sync.Mutex<HubState>) needs { std.sys.Net } {
     for p in state.peers { transport.close(p.fd) }
 }
 
-priv layer LiveHub: Live needs { std.sys.Net, std.sys.Clock, sql.Db } {
+priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } {
     let attempts: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let window: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let state: std.sync.Mutex<HubState> = std.sync.Mutex.new(HubState {})
@@ -378,11 +496,12 @@ priv layer LiveHub: Live needs { std.sys.Net, std.sys.Clock, sql.Db } {
     }
 }
 
-priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Random, Live } {
+priv layer RainStream: http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let routes = endpoints()
         for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
-        web_routes(mut b)?
+        b.add_endpoint(http.get_route("/auth/csrf"),900006)?
+        contract_routes(mut b)?
         b.add_endpoint(http.post_route("/auth/register"),900001)?
         b.add_endpoint(http.post_route("/auth/login"),900002)?
         b.add_endpoint(http.post_route("/auth/logout"),900003)?
@@ -402,7 +521,7 @@ priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Ran
         } else if http.unmatched_response(req) is .Some(error) { error }
         else if socket {
             let raw = req.param(0) ?? ""
-            let account = match principal(token) ?? .None {
+            let account = match Sessions.resolve(token) ?? .None {
                 .Some(actor) => actor.id,
                 .None => 0,
             }
@@ -423,7 +542,30 @@ priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Ran
     fn on_upgrade_detach(move detached: http.DetachedConn) { Live.attach(move detached) }
 }
 
-priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+@derive(Copy)
+priv enum SessionConfigError { Invalid }
+
+priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+    let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
+    if store == "database" {
+        provide { DatabaseSessions } { serve_sessions()? }
+        return
+    }
+    if store == "cookie" {
+        let encoded = std.sys.Env.var("RAIN_SESSION_KEY") ?? ""
+        if encoded.len() == 64 {
+            let key = std.enc.hex_decode_vec(encoded) ?? []
+            if key.len() == 32 {
+                provide { CookieSessions(move key) } { serve_sessions()? }
+                return
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Use RAIN_SESSION_STORE=database or cookie with RAIN_SESSION_KEY set to 32 random bytes encoded as 64 hex characters")
+    fail SessionConfigError.Invalid
+}
+
+priv fn serve_sessions() needs { Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
     provide { LiveHub, RainStream } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,3000)?
@@ -445,7 +587,7 @@ priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, s
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { http.StreamApp, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+priv layer PolicyTest: http.App needs { Sessions, http.StreamApp, sql.Db, std.sys.Clock, std.sys.Random, Live } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.StreamApp.routes(mut b)?
     }
@@ -455,19 +597,16 @@ priv layer PolicyTest: http.App needs { http.StreamApp, sql.Db, std.sys.Clock, s
     }
 }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, LiveHub, RainStream, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseSessions, LiveHub, RainStream, PolicyTest }
 
-priv fn test_session(name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
     let id = signup(name,nonce()?,"fixture")?
-    let raw = nonce()?
-    let token = std.enc.hex_32(std.crypto.sha256(raw))
-    let expires = web_now() + 3600
-    let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+    let raw = Sessions.issue(id)?
     "rain_session=$raw"
 }
 
 priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> http.TestRes needs { http.App } {
-    let req = http.TestReq.new(method,path).header("Cookie",cookie)
+    let req = http.TestReq.new(method,path).header("Cookie",cookie).header("X-CSRF-Token",csrf_token(cookie_value(cookie,"rain_session"),""))
     if !body.is_empty() { return http.call_req(req.header("Content-Type","application/json").body_text(body)) }
     http.call_req(req)
 }
@@ -483,16 +622,49 @@ test "policy adapter rejects anonymous access and revokes real sessions" {
     }
 }
 
-test "web sessions respect expiry and explicit revocation" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+test "database sessions expire" {
+    provide { WebTests } {
+        migrate()?
         web_schema()?
-        let now = web_now()
-        let later = now + 10
+        let cookie = test_session("Expired")?
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+        sql.exec_script("UPDATE rain_sessions SET expires=0")?
+        assert as_user(cookie,.Get,"/auth/me").status == 401
+    }
+}
+
+test "encrypted sessions validate key, authenticity, expiry and revocation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        web_schema()?
         sql.exec_script("INSERT INTO rain_accounts(id,name,salt,digest) VALUES(1,'Example','test','test')")?
-        let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES('old',1,$now),('active',1,$later)".exec()?
-        assert principal("old")?.is_none()
-        assert principal("active")?.is_some()
-        let _ = sql"DELETE FROM rain_sessions WHERE token='active'".exec()?
-        assert principal("active")?.is_none()
+        let key = std.enc.hex_decode_vec(nonce()?)?
+        let old = seal_session(key,Claims { id: 1, expires: web_now() })?
+        let other = std.enc.hex_decode_vec(nonce()?)?
+        provide { CookieSessions(move key) } {
+            let raw = Sessions.issue(1)?
+            assert raw != Sessions.issue(1)?
+            assert open_session(other,raw).is_none()
+            assert Sessions.resolve(raw)?.is_some()
+            assert Sessions.resolve(old)?.is_none()
+            assert Sessions.resolve("${raw}00")?.is_none()
+            assert sql"SELECT count(*) FROM rain_sessions".scalar<i64>()? == 0
+            Sessions.revoke(raw)?
+            assert Sessions.resolve(raw)?.is_none()
+        }
+    }
+}
+
+test "unsafe requests require the current session CSRF token" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let a = test_session("One")?
+        let b = test_session("Two")?
+        let req = http.TestReq.new(.Post,"/auth/logout").header("Cookie",a)
+        assert http.call_req(req).status == 403
+        let wrong = csrf_token(cookie_value(b,"rain_session"),"")
+        assert http.call_req(http.TestReq.new(.Post,"/auth/logout").header("Cookie",a).header("X-CSRF-Token",wrong)).status == 403
+        assert as_user(a,.Get,"/auth/me").status == 200
+        assert as_user(a,.Post,"/auth/logout").status == 204
     }
 }

@@ -69,7 +69,8 @@ const sockets=new Map()
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){$('#notice').textContent=error.message}
 async function api(path,data,method='POST'){
-  const res=await fetch('/'+path,data?{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+  const csrf=data?(await api('auth/csrf')).token:''
+  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()

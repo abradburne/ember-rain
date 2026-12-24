@@ -91,7 +91,8 @@ const sockets=new Map()
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){$('#notice').textContent=error.message}
 async function api(path,data,method='POST'){
-  const res=await fetch('/'+path,data?{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+  const csrf=data?(await api('auth/csrf')).token:''
+  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
@@ -296,7 +297,8 @@ document.querySelector('form').onsubmit=async e=>{
   const form=e.target, error=form.querySelector('p')
   error.textContent=''
   try{
-    const r=await fetch('/auth/'+e.submitter.value,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))})
+    const csrf=(await (await fetch('/auth/csrf',{cache:'no-store'})).json()).token
+    const r=await fetch('/auth/'+e.submitter.value,{method:'POST',headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))})
     if(r.ok)location.replace('/')
     else error.textContent=(await r.json()).message||'Please try again'
   }catch{error.textContent='Unable to sign in'}
@@ -306,6 +308,95 @@ document.querySelector('form').onsubmit=async e=>{
     html
 }
 
+
+@derive(Copy, Eq)
+priv enum WebRoute {
+    Op_register,
+    Op_login,
+    Op_me,
+    Op_logout,
+    Op_list_users,
+    Op_list_rooms,
+    Op_create_rooms,
+    Op_create_messages,
+    Op_room_memberships(i64),
+    Op_room_messages(i64),
+    Op_reviseRoom(i64),
+    Op_openDirect,
+    Op_listNotifications,
+    Op_readThrough(i64),
+    Op_setInvolvement(i64),
+    Op_csrf,
+}
+
+priv fn typed_route(req: http.Request) -> Option<WebRoute> {
+    let path = req.route_pattern() ?? return .None
+    if req.method() == .Post && path == "/auth/register" {
+        return .Some(.Op_register)
+    }
+    if req.method() == .Post && path == "/auth/login" {
+        return .Some(.Op_login)
+    }
+    if req.method() == .Get && path == "/auth/me" {
+        return .Some(.Op_me)
+    }
+    if req.method() == .Post && path == "/auth/logout" {
+        return .Some(.Op_logout)
+    }
+    if req.method() == .Get && path == "/users" {
+        return .Some(.Op_list_users)
+    }
+    if req.method() == .Get && path == "/rooms" {
+        return .Some(.Op_list_rooms)
+    }
+    if req.method() == .Post && path == "/rooms" {
+        return .Some(.Op_create_rooms)
+    }
+    if req.method() == .Post && path == "/messages" {
+        return .Some(.Op_create_messages)
+    }
+    if req.method() == .Get && path == "/rooms/{id}/memberships" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_room_memberships(id))
+    }
+    if req.method() == .Get && path == "/rooms/{id}/messages" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_room_messages(id))
+    }
+    if req.method() == .Put && path == "/rooms/{id}" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_reviseRoom(id))
+    }
+    if req.method() == .Post && path == "/directs" {
+        return .Some(.Op_openDirect)
+    }
+    if req.method() == .Get && path == "/notifications" {
+        return .Some(.Op_listNotifications)
+    }
+    if req.method() == .Put && path == "/rooms/{id}/read" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_readThrough(id))
+    }
+    if req.method() == .Put && path == "/rooms/{id}/involvement" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_setInvolvement(id))
+    }
+    if req.method() == .Get && path == "/auth/csrf" {
+        return .Some(.Op_csrf)
+    }
+    .None
+}
+
+priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_endpoint(http.get_route("/notifications"),1000014)?
+    b.add_endpoint(http.put_route("/rooms/{id}/read"),1000015)?
+    b.add_endpoint(http.put_route("/rooms/{id}/involvement"),1000016)?
+}
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
   "info": {
@@ -428,15 +519,78 @@ priv fn web_contract() -> str { r#####"{
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/auth/login": {
@@ -467,15 +621,78 @@ priv fn web_contract() -> str { r#####"{
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/auth/me": {
@@ -483,7 +700,26 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "me",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -505,9 +741,53 @@ priv fn web_contract() -> str { r#####"{
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/live/{topic}": {
@@ -550,7 +830,29 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "list_users",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "name"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -639,10 +941,54 @@ priv fn web_contract() -> str { r#####"{
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
-        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts."
+        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts.",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/messages": {
@@ -672,15 +1018,90 @@ priv fn web_contract() -> str { r#####"{
         },
         "responses": {
           "201": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "room_id": {
+                      "type": "integer"
+                    },
+                    "creator_id": {
+                      "type": "integer"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "sent_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "room_id",
+                    "creator_id",
+                    "body",
+                    "sent_at"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
-            "description": "Denied by policy or origin"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/rooms/{id}/memberships": {
@@ -688,7 +1109,33 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "room_memberships",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "user_id": {
+                        "type": "integer"
+                      },
+                      "room_id": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "user_id",
+                      "room_id"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -714,7 +1161,41 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "room_messages",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "room_id": {
+                        "type": "integer"
+                      },
+                      "creator_id": {
+                        "type": "integer"
+                      },
+                      "body": {
+                        "type": "string"
+                      },
+                      "sent_at": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "room_id",
+                      "creator_id",
+                      "body",
+                      "sent_at"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -785,7 +1266,40 @@ priv fn web_contract() -> str { r#####"{
             }
           },
           "403": {
-            "description": "Not the creator, not a member, or a fixed conversation"
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "description": "Creator only. Replace the selected audience and name. Opening a room exposes all history to everyone. Directs cannot be revised.",
@@ -797,6 +1311,15 @@ priv fn web_contract() -> str { r#####"{
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ]
       }
@@ -843,13 +1366,57 @@ priv fn web_contract() -> str { r#####"{
           "401": {
             "description": "Sign in required"
           },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
           "409": {
             "description": "Unknown participant"
           },
           "422": {
-            "description": "Invalid selection"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
+          }
+        ]
       }
     },
     "/notifications": {
@@ -878,7 +1445,8 @@ priv fn web_contract() -> str { r#####"{
           "401": {
             "description": "Sign in required"
           }
-        }
+        },
+        "x-rain-route": true
       }
     },
     "/rooms/{id}/read": {
@@ -894,6 +1462,15 @@ priv fn web_contract() -> str { r#####"{
               "type": "integer",
               "minimum": 1
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ],
         "requestBody": {
@@ -930,12 +1507,43 @@ priv fn web_contract() -> str { r#####"{
             "description": "Sign in required"
           },
           "403": {
-            "description": "Membership required"
+            "description": "Origin, CSRF or authorization denied"
           },
           "422": {
-            "description": "Invalid input"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "x-rain-route": true
       }
     },
     "/rooms/{id}/involvement": {
@@ -951,6 +1559,15 @@ priv fn web_contract() -> str { r#####"{
               "type": "integer",
               "minimum": 1
             }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token from GET /auth/csrf with the same cookies"
           }
         ],
         "requestBody": {
@@ -990,10 +1607,67 @@ priv fn web_contract() -> str { r#####"{
             "description": "Sign in required"
           },
           "403": {
-            "description": "Membership required"
+            "description": "Origin, CSRF or authorization denied"
           },
           "422": {
-            "description": "Invalid input"
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-rain-route": true
+      }
+    },
+    "/auth/csrf": {
+      "get": {
+        "operationId": "csrf",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Token for the current browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token"
+                  ]
+                }
+              }
+            }
           }
         }
       }
