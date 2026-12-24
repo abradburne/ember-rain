@@ -70,6 +70,8 @@ Back up the database and drain old listeners before `rain migrate`. Check `rain 
 
 An operator verifies the person’s identity and account ID, then runs `rain access recover ID` privately against the correct database. Keep the JSON and its secret recovery code out of agent prompts, logs and URLs. Deliver the code privately. Reissuing a code replaces the previous one. Use `rain access revoke ID` to cancel it and terminate all sessions.
 
+Use `rain access status ID` from the operator terminal to verify suspension, the number of unexpired grants and whether a recovery code is pending. It never prints an account name, code or cookie. Keep the report private.
+
 While signed out, select **Use a recovery code**. Submit the account name, code and a new password within 15 minutes. Rain consumes the code once, revokes all sessions and requires a new login. Room memberships, messages and attachments stay with the same account. The [operator guide](https://github.com/abradburne/rain/blob/main/OPERATIONS.md#recover-an-account) covers private delivery and the API.
 
 ### Browser clients

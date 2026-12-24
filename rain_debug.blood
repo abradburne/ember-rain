@@ -303,8 +303,8 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
     let lost = unserved_jobs(now) ?? -1
     let discarded = sql"SELECT count(*) FROM rain_jobs WHERE state='discarded'".scalar<i64>() ?? -1
     let cleanup = sql"SELECT count(*) FROM rain_gc WHERE due<=$now".scalar<i64>() ?? -1
-    let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
-    let session = store == "database" || (store == "cookie" && (std.enc.hex_decode_vec(std.sys.Env.var("RAIN_SESSION_KEY") ?? "") ?? []).len() == 32)
+    let store = session_mode()
+    let session = store == "database" || (store == "cookie" && configured_session_key().is_some())
     let origin = !production || origin_host(std.sys.Env.var("RAIN_ORIGIN") ?? "").is_some()
     let listener = server_config()
     let ok = listener && staffed && mode != "invalid" && schema && journal && cleanup >= 0 && lost == 0 && discarded == 0 && session && origin
@@ -312,12 +312,12 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
         else if mode == "invalid" { "Set RAIN_REGISTRATION to closed, invite or open" }
         else if !session { "Check RAIN_SESSION_STORE and RAIN_SESSION_KEY" }
         else if !listener { "Check RAIN_PORT and RAIN_HTTP_LIMIT" }
-        else if !origin { "Set RAIN_ORIGIN to the public HTTPS origin" }
+        else if !origin { "Set RAIN_ORIGIN to the public HTTPS origin with a lowercase host, no path and no :443" }
         else if !staffed || lost > 0 { "Check rain jobs health and start a worker for the affected queues" }
         else if discarded > 0 { "Review rain jobs list before retrying discarded jobs" }
         else if cleanup > 0 { "Check rain storage explain and the cleanup schedule" }
         else { "No immediate action" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"runtime\":$runtime,\"registration\":\"$mode\",\"workers\":${std.json.encode(report)},\"single_web_process\":false,\"live_sequence\":$live,\"schema_ready\":$schema,\"journal_ready\":$journal,\"oldest\":$oldest,\"newest\":$newest,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"listener_config\":$listener,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"runtime\":$runtime,\"registration\":\"$mode\",\"workers\":${std.json.encode(report)},\"single_web_process\":false,\"live_sequence\":$live,\"schema_ready\":$schema,\"journal_ready\":$journal,\"oldest\":$oldest,\"newest\":$newest,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"session_store\":\"$store\",\"listener_config\":$listener,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }
 

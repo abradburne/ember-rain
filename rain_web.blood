@@ -183,11 +183,44 @@ priv fn take_invite(raw: str, now: i64) -> bool needs { sql.Db } fails { sql.Err
     sql"DELETE FROM rain_invites WHERE token=$token AND expires>$now RETURNING expires".scalar_opt<i64>()?.is_some()
 }
 
+@derive(sql.Row, Copy)
+priv struct AccessCounts { suspensions: i64, grants: i64, pending: i64 }
+
+// Select only counts. The operator report needs no names, fingerprints,
+// device identifiers, credentials or individual session timestamps.
+@derive(std.Json, Copy)
+priv struct AccessStatus {
+    schema_version: i64 = 1,
+    ok: bool = true,
+    account_id: i64,
+    suspended: bool,
+    unexpired_grants: i64,
+    recovery_pending: bool,
+}
+
+priv fn access_status(id: i64, now: i64) -> Option<AccessStatus> needs { sql.Db } fails { sql.Error } {
+    let idle = now-1800
+    let .Some(counts) = sql"SELECT (SELECT count(*) FROM rain_suspended WHERE account_id=a.id) AS suspensions,(SELECT count(*) FROM rain_access WHERE account_id=a.id AND expires>$now AND seen_at>$idle) AS grants,(SELECT count(*) FROM rain_recoveries WHERE account_id=a.id AND expires>$now) AS pending FROM rain_accounts a WHERE a.id=$id".query_opt<AccessCounts>()? else { return .None }
+    .Some(AccessStatus { account_id:id, suspended:counts.suspensions > 0, unexpired_grants:counts.grants, recovery_pending:counts.pending > 0 })
+}
+
+priv fn operator_id(input: str) -> i64 {
+    let id = std.num.parse_i64(input) ?? 0
+    if id > 0 && std.text.show(id) == input { id } else { 0 }
+}
+
 priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     if runtime_version()? != WEB_VERSION { return debug_error("Run rain migrate before managing access") }
+    if args.len() == 3 && args[1] == "status" {
+        let id = operator_id(args[2])
+        if id < 1 { return debug_error("Expected access status ID") }
+        let .Some(report) = access_status(id,web_now())? else { return debug_error("Unknown account") }
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 1u8
+        return 0u8
+    }
     if args.len() == 3 && args[1] == "recover" {
-        let id = std.num.parse_i64(args[2]) ?? 0
-        if id < 1 || std.text.show(id) != args[2] { return debug_error("Expected access recover ID") }
+        let id = operator_id(args[2])
+        if id < 1 { return debug_error("Expected access recover ID") }
         let raw = nonce()?
         let now = web_now()
         let expires = now+RECOVERY_TTL
@@ -205,9 +238,9 @@ priv fn access_command(args: Vec<str>) -> u8 needs { sql.Db, std.sys.Random, std
         std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":true,\"invite\":\"$raw\",\"expires\":$expires}\n") ?? return 1u8
         return 0u8
     }
-    if args.len() != 3 { return debug_error("Expected access invite, recover ID, suspend ID, resume ID, revoke ID or reset --all") }
+    if args.len() != 3 { return debug_error("Expected access status ID, invite, recover ID, suspend ID, resume ID, revoke ID or reset --all") }
     let action = args[1].clone()
-    let id = std.num.parse_i64(args[2]) ?? 0
+    let id = operator_id(args[2])
     if action == "reset" && args[2] == "--all" {
         manage_access(action,0)?
     } else if id > 0 && (action == "suspend" || action == "resume" || action == "revoke") {
@@ -1464,15 +1497,17 @@ priv layer RainStream(instance: str, expected: str, authority: str, recording: b
 priv enum SessionConfigError { Invalid }
 
 priv fn origin_host(origin: str) -> Option<str> {
-    if !origin.starts_with("https://") || origin.len() < 9 || origin.len() > 261 { return .None }
+    if !origin.starts_with("https://") || origin.len() < 9 || origin.len() > 267 { return .None }
     let authority = origin[8..].clone()
     let chunks = authority.split(":")
-    if chunks.len() > 2 { return .None }
+    if chunks.is_empty() || chunks.len() > 2 || authority.ends_with(":") { return .None }
     if chunks.len() == 2 {
         let port = std.num.parse_i64(chunks[1]) ?? return .None
         if port < 1 || port > 65535 || port == 443 || std.text.show(port) != chunks[1] { return .None }
     }
     let host = chunks[0].clone()
+    if host.is_empty() || host.len() > 253 || host != std.text.ascii_lower_str(host) { return .None }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") { return .None }
     for i in 0..host.len() {
         let b = host.byte(i)
         if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return .None }
@@ -1493,11 +1528,51 @@ priv fn dev_jobs(now: i64, recording: bool) needs { Storage, sql.Db, std.sys.Std
     }
 }
 
+priv fn valid_listener(port_text: str, limit_text: str) -> bool {
+    let port = std.num.parse_u64(port_text) ?? 0
+    let limit = std.num.parse_u64(limit_text) ?? 0
+    port > 0 && port <= 65535 && std.text.show(port) == port_text && limit >= 1 && limit <= 256 && std.text.show(limit) == limit_text
+}
+
 priv fn server_config() -> bool needs { std.sys.Env } {
-    let value = std.sys.Env.var("RAIN_PORT") ?? "3000"
-    let port = std.num.parse_u64(value) ?? 0
-    let limit = std.num.parse_u64(std.sys.Env.var("RAIN_HTTP_LIMIT") ?? "256") ?? 0
-    port > 0 && port <= 65535 && std.text.show(port) == value && limit >= 1 && limit <= 256
+    valid_listener(std.sys.Env.var("RAIN_PORT") ?? "3000",std.sys.Env.var("RAIN_HTTP_LIMIT") ?? "256")
+}
+
+priv fn session_mode() -> str needs { std.sys.Env } {
+    let mode = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
+    if mode == "database" || mode == "cookie" { mode } else { "invalid" }
+}
+
+priv fn decode_session_key(encoded: str) -> Option<Vec<u8>> {
+    if encoded.len() != 64 { return .None }
+    let key = std.enc.hex_decode_vec(encoded) ?? return .None
+    if key.len() != 32 { return .None }
+    .Some(move key)
+}
+
+priv fn configured_session_key() -> Option<Vec<u8>> needs { std.sys.Env } {
+    decode_session_key(std.sys.Env.var("RAIN_SESSION_KEY") ?? "")
+}
+
+test "doctor and listener share canonical production configuration checks" {
+    assert origin_host("https://app.example") == .Some("app.example")
+    assert origin_host("https://127.0.0.1:8443") == .Some("127.0.0.1:8443")
+    for authority in ["",":8443","app:","app:0","app:443","app:0443","app:65536","App.Example","app..example","app.",".app","-app","app-.example","app/","app?x","app#top","user@app","app app"] {
+        assert origin_host("https://$authority").is_none()
+    }
+    assert origin_host("http://app.example").is_none()
+    assert valid_listener("1","1")
+    assert valid_listener("65535","256")
+    for bad in ["","0001","+1","0","-1","1 ","65536"] {
+        assert !valid_listener(bad,"256")
+        assert !valid_listener("3000",bad)
+    }
+    assert !valid_listener("3000","257")
+    let example = fingerprint("format only")
+    assert decode_session_key(example).is_some()
+    assert decode_session_key(example[1..]).is_none()
+    assert decode_session_key("$example ").is_none()
+    assert decode_session_key("x${example[1..]}").is_none()
 }
 
 priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
@@ -1514,24 +1589,20 @@ priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys
     let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://$host" }
     if production {
         let .Some(allowed) = origin_host(origin) else {
-            std.sys.Stdio.eprintln("Production requires RAIN_ORIGIN=https://your.domain and a local TLS proxy")
+            std.sys.Stdio.eprintln("Use RAIN_ORIGIN=https://your.domain with a lowercase host, no path or :443, and a local TLS proxy")
             fail SessionConfigError.Invalid
         }
         host = allowed.clone()
     }
-    let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
+    let store = session_mode()
     if store == "database" {
         provide { DatabaseSessions } { serve_sessions(dev,production,origin,host,port.to_u16())? }
         return
     }
     if store == "cookie" {
-        let encoded = std.sys.Env.var("RAIN_SESSION_KEY") ?? ""
-        if encoded.len() == 64 {
-            let key = std.enc.hex_decode_vec(encoded) ?? []
-            if key.len() == 32 {
-                provide { CookieSessions(move key) } { serve_sessions(dev,production,origin,host,port.to_u16())? }
-                return
-            }
+        if configured_session_key() is .Some(key) {
+            provide { CookieSessions(move key) } { serve_sessions(dev,production,origin,host,port.to_u16())? }
+            return
         }
     }
     std.sys.Stdio.eprintln("Use RAIN_SESSION_STORE=database or cookie with RAIN_SESSION_KEY set to 32 random bytes encoded as 64 hex characters")
@@ -1655,6 +1726,39 @@ test "runtime 3 upgrades an existing account without replaying application backf
         assert runtime_version()? == 3
         assert sql"SELECT count(*) FROM rain_recoveries".scalar<i64>()? == 0
         assert as_user(cookie,.Get,"/auth/me").status == 200
+    }
+}
+
+test "operator status counts live grants without exposing credentials or refreshing activity" {
+    for bad in ["0","01","-1","+1"," 1","1 ","1x","9223372036854775808"] { assert operator_id(bad) == 0 }
+    assert operator_id("19") == 19
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Private Name")?
+        let now = web_now()
+        let code = fingerprint("recovery")
+        let token = fingerprint(code)
+        assert grant_recovery(1,token,now)?
+        let .Some(grant) = access_status(1,now)? else { fail sql.Error.Internal }
+        assert grant.account_id == 1
+        assert grant.unexpired_grants == 1
+        assert grant.recovery_pending
+        assert !grant.suspended
+        let report = std.json.encode(grant)
+        assert !report.contains("Private Name")
+        assert !report.contains(cookie_value(cookie,"rain_session"))
+        assert !report.contains(code)
+        assert !report.contains(token)
+        assert access_status(2,now)?.is_none()
+        let .Some(later) = access_status(1,now+1800)? else { fail sql.Error.Internal }
+        assert later.unexpired_grants == 0
+        assert !later.recovery_pending
+        assert sql"SELECT count(*) FROM rain_access WHERE seen_at=$now".scalar<i64>()? == 1
+        manage_access("suspend",1)?
+        let .Some(revoked) = access_status(1,now)? else { fail sql.Error.Internal }
+        assert revoked.suspended
+        assert revoked.unexpired_grants == 0
+        assert !revoked.recovery_pending
     }
 }
 
