@@ -8,8 +8,8 @@ test "membership is unique, missing parents fail and room histories are isolated
             let member = r#"{"room_id":1,"user_id":1}"#
             assert request(router, "POST", "/users", r#"{"name":"Ada"}"#).contains(" 201 ")
             assert request(router, "POST", "/memberships", member).contains(" 409 ")
-            assert request(router, "POST", "/rooms", r#"{"name":"Studio","creator_id":1}"#).contains(" 201 ")
-            assert request(router, "POST", "/rooms", r#"{"name":"General","creator_id":1}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"Studio","creator_id":1,"visibility":"closed","label":"test"}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"General","creator_id":1,"visibility":"closed","label":"test"}"#).contains(" 201 ")
             assert request(router, "POST", "/memberships", member).contains(" 201 ")
             assert request(router, "POST", "/memberships", member).contains(" 409 ")
             assert request(router, "POST", "/messages", r#"{"creator_id":1,"room_id":1,"body":"hello","sent_at":42}"#).contains(" 201 ")
@@ -35,6 +35,9 @@ test "upgrade preserves rows and refuses a modified migration ledger" {
         assert applied_count()? == 7
         migrate()?
         assert applied_count()? == steps.len()
+        grant_open_rooms()?
+        grant_open_rooms()?
+        assert member(1,1)?
         let messages = messages_by_room_id(1)?
         assert messages.len() == 1
         assert messages[0].body == "before"

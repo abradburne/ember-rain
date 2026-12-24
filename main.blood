@@ -37,7 +37,7 @@ pub fn main() -> u8 {
                 let before = applied_count()?
                 let total = migrations().len()
                 if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
-                    if args[0] == "migrate" { migrate()?; web_schema()? }
+                    if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()? }
                     let current = applied_count()?
                     std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
                 } else if before != total {

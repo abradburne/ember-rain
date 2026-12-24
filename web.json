@@ -11,6 +11,39 @@
         "in": "cookie",
         "name": "rain_session"
       }
+    },
+    "schemas": {
+      "Conversation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "open",
+              "closed",
+              "direct"
+            ]
+          },
+          "creator_id": {
+            "type": "integer"
+          },
+          "manage": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "visibility",
+          "creator_id",
+          "manage"
+        ]
+      }
     }
   },
   "security": [
@@ -149,11 +182,19 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "const": "me"
+                }
+              ]
             }
           }
         ],
-        "description": "WebSocket upgrade. Receive changed events, then fetch updated data over HTTP. Topic 0 is the directory. Other topics are joined room IDs."
+        "description": "0 watches the open directory. me receives private changes for this account. A positive room id requires membership. Refetch on changed events."
       }
     },
     "/users": {
@@ -177,7 +218,17 @@
         "operationId": "list_rooms",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Conversation"
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -185,7 +236,8 @@
           "403": {
             "description": "Denied by policy or origin"
           }
-        }
+        },
+        "description": "Only rooms and direct conversations of the current user. Direct names show other participants."
       },
       "post": {
         "operationId": "create_rooms",
@@ -198,10 +250,27 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "closed"
+                    ]
+                  },
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
                   }
                 },
                 "required": [
-                  "name"
+                  "name",
+                  "visibility"
                 ]
               }
             }
@@ -209,41 +278,14 @@
         },
         "responses": {
           "201": {
-            "description": "Success"
-          },
-          "401": {
-            "description": "Sign in required or invalid credentials"
-          },
-          "403": {
-            "description": "Denied by policy or origin"
-          }
-        }
-      }
-    },
-    "/memberships": {
-      "post": {
-        "operationId": "create_memberships",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "room_id": {
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "room_id"
-                ]
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
               }
             }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Success"
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -251,7 +293,8 @@
           "403": {
             "description": "Denied by policy or origin"
           }
-        }
+        },
+        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts."
       }
     },
     "/messages": {
@@ -342,6 +385,123 @@
             }
           }
         ]
+      }
+    },
+    "/rooms/{id}": {
+      "put": {
+        "operationId": "reviseRoom",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "closed"
+                    ]
+                  },
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
+                  }
+                },
+                "required": [
+                  "name",
+                  "visibility"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the creator, not a member, or a fixed conversation"
+          }
+        },
+        "description": "Creator only. Replace the selected audience and name. Opening a room exposes all history to everyone. Directs cannot be revised.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/directs": {
+      "post": {
+        "operationId": "openDirect",
+        "description": "Find or create a conversation for this exact participant set. Empty user_ids opens a self conversation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
+                  }
+                },
+                "required": [
+                  "user_ids"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "409": {
+            "description": "Unknown participant"
+          },
+          "422": {
+            "description": "Invalid selection"
+          }
+        }
       }
     }
   }

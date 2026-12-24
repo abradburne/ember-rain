@@ -1,4 +1,4 @@
-// rain 0.2.0 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]}]
+// rain 0.2.0 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]}]
 namespace app
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -11,6 +11,10 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 6, name: "unique_memberships", up: "CREATE UNIQUE INDEX [rain_unique_6] ON [memberships] ([room_id], [user_id])" },
         sql.Migration { version: 7, name: "create_messages", up: "CREATE TABLE [messages] (id INTEGER PRIMARY KEY AUTOINCREMENT, [room_id] INTEGER NOT NULL REFERENCES [rooms](id) ON DELETE RESTRICT, [creator_id] INTEGER NOT NULL REFERENCES [users](id) ON DELETE RESTRICT, [body] TEXT NOT NULL); CREATE INDEX [rain_7_room_id] ON [messages] ([room_id]); CREATE INDEX [rain_7_creator_id] ON [messages] ([creator_id])" },
         sql.Migration { version: 8, name: "add_messages", up: "ALTER TABLE [messages] ADD COLUMN [sent_at] INTEGER NOT NULL DEFAULT 0" },
+        sql.Migration { version: 9, name: "add_rooms", up: "ALTER TABLE [rooms] ADD COLUMN [visibility] TEXT NOT NULL DEFAULT ''; ALTER TABLE [rooms] ADD COLUMN [label] TEXT NOT NULL DEFAULT ''" },
+        sql.Migration { version: 10, name: "create_directs", up: "CREATE TABLE [directs] (id INTEGER PRIMARY KEY AUTOINCREMENT, [room_id] INTEGER NOT NULL REFERENCES [rooms](id) ON DELETE RESTRICT, [participant_key] TEXT NOT NULL); CREATE INDEX [rain_10_room_id] ON [directs] ([room_id])" },
+        sql.Migration { version: 11, name: "unique_directs", up: "CREATE UNIQUE INDEX [rain_unique_11] ON [directs] ([participant_key])" },
+        sql.Migration { version: 12, name: "unique_directs", up: "CREATE UNIQUE INDEX [rain_unique_12] ON [directs] ([room_id])" },
     ]
 }
 
@@ -48,11 +52,14 @@ priv fn endpoints() -> Vec<http.Endpoint> {
         http.get_route("/memberships/{id}"), http.put_route("/memberships/{id}"), http.delete_route("/memberships/{id}"),
         http.get_route("/messages"), http.post_route("/messages"),
         http.get_route("/messages/{id}"), http.put_route("/messages/{id}"), http.delete_route("/messages/{id}"),
+        http.get_route("/directs"), http.post_route("/directs"),
+        http.get_route("/directs/{id}"), http.put_route("/directs/{id}"), http.delete_route("/directs/{id}"),
         http.get_route("/users/{id}/rooms"), http.get_route("/rooms/{id}/relationships/creator_id"),
         http.get_route("/rooms/{id}/memberships"), http.get_route("/memberships/{id}/relationships/room_id"),
         http.get_route("/users/{id}/memberships"), http.get_route("/memberships/{id}/relationships/user_id"),
         http.get_route("/rooms/{id}/messages"), http.get_route("/messages/{id}/relationships/room_id"),
         http.get_route("/users/{id}/messages"), http.get_route("/messages/{id}/relationships/creator_id"),
+        http.get_route("/rooms/{id}/directs"), http.get_route("/directs/{id}/relationships/room_id"),
     ]
 }
 
@@ -62,21 +69,24 @@ priv fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sq
     if route >= 7 && route < 12 { return handle_rooms(req, route - 7)? }
     if route >= 12 && route < 17 { return handle_memberships(req, route - 12)? }
     if route >= 17 && route < 22 { return handle_messages(req, route - 17)? }
-    if route == 22 { return handle_rooms_by_creator_id(req)? }
-    if route == 23 { return handle_parent_rooms_creator_id(req)? }
-    if route == 24 { return handle_memberships_by_room_id(req)? }
-    if route == 25 { return handle_parent_memberships_room_id(req)? }
-    if route == 26 { return handle_memberships_by_user_id(req)? }
-    if route == 27 { return handle_parent_memberships_user_id(req)? }
-    if route == 28 { return handle_messages_by_room_id(req)? }
-    if route == 29 { return handle_parent_messages_room_id(req)? }
-    if route == 30 { return handle_messages_by_creator_id(req)? }
-    if route == 31 { return handle_parent_messages_creator_id(req)? }
+    if route >= 22 && route < 27 { return handle_directs(req, route - 22)? }
+    if route == 27 { return handle_rooms_by_creator_id(req)? }
+    if route == 28 { return handle_parent_rooms_creator_id(req)? }
+    if route == 29 { return handle_memberships_by_room_id(req)? }
+    if route == 30 { return handle_parent_memberships_room_id(req)? }
+    if route == 31 { return handle_memberships_by_user_id(req)? }
+    if route == 32 { return handle_parent_memberships_user_id(req)? }
+    if route == 33 { return handle_messages_by_room_id(req)? }
+    if route == 34 { return handle_parent_messages_room_id(req)? }
+    if route == 35 { return handle_messages_by_creator_id(req)? }
+    if route == 36 { return handle_parent_messages_creator_id(req)? }
+    if route == 37 { return handle_directs_by_room_id(req)? }
+    if route == 38 { return handle_parent_directs_room_id(req)? }
     missing()
 }
 
-priv fn index_page() -> str { r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p><article><a href="/users">/users ↗</a><code>name:string</code></article><article><a href="/rooms">/rooms ↗</a><code>name:string, creator_id:User</code></article><article><a href="/memberships">/memberships ↗</a><code>room_id:Room, user_id:User</code></article><article><a href="/messages">/messages ↗</a><code>room_id:Room, creator_id:User, body:string, sent_at:integer</code></article></html>"## }
-priv fn contract() -> str { r##"{"openapi":"3.1.0","info":{"title":"Rain","version":"0.2.0"},"paths":{"/users":{"get":{"operationId":"listUser","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}}}}},"post":{"operationId":"createUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/users/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getUser","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteUser","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms":{"get":{"operationId":"listRoom","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name","creator_id"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}}}}},"post":{"operationId":"createRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"name":"Rain","creator_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/rooms/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getRoom","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"name":"Rain","creator_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteRoom","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/memberships":{"get":{"operationId":"listMembership","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}}}}},"post":{"operationId":"createMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/memberships/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMembership","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMembership","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/messages":{"get":{"operationId":"listMessage","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}}}}},"post":{"operationId":"createMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/messages/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMessage","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMessage","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms/{id}/relationships/creator_id":{"get":{"operationId":"parent_rooms_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/rooms":{"get":{"operationId":"rooms_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/room_id":{"get":{"operationId":"parent_memberships_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/memberships":{"get":{"operationId":"memberships_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/user_id":{"get":{"operationId":"parent_memberships_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/memberships":{"get":{"operationId":"memberships_by_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/room_id":{"get":{"operationId":"parent_messages_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/messages":{"get":{"operationId":"messages_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/creator_id":{"get":{"operationId":"parent_messages_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/messages":{"get":{"operationId":"messages_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}}}"## }
+priv fn index_page() -> str { r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p><article><a href="/users">/users ↗</a><code>name:string</code></article><article><a href="/rooms">/rooms ↗</a><code>name:string, creator_id:User, visibility:string, label:string</code></article><article><a href="/memberships">/memberships ↗</a><code>room_id:Room, user_id:User</code></article><article><a href="/messages">/messages ↗</a><code>room_id:Room, creator_id:User, body:string, sent_at:integer</code></article><article><a href="/directs">/directs ↗</a><code>room_id:Room, participant_key:string</code></article></html>"## }
+priv fn contract() -> str { r##"{"openapi":"3.1.0","info":{"title":"Rain","version":"0.2.0"},"paths":{"/users":{"get":{"operationId":"listUser","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}}}}},"post":{"operationId":"createUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/users/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getUser","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteUser","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms":{"get":{"operationId":"listRoom","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}}}}},"post":{"operationId":"createRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/rooms/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getRoom","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteRoom","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/memberships":{"get":{"operationId":"listMembership","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}}}}},"post":{"operationId":"createMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/memberships/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMembership","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMembership","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/messages":{"get":{"operationId":"listMessage","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}}}}},"post":{"operationId":"createMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/messages/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMessage","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMessage","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/directs":{"get":{"operationId":"listDirect","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}}}}},"post":{"operationId":"createDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/directs/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getDirect","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteDirect","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms/{id}/relationships/creator_id":{"get":{"operationId":"parent_rooms_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/rooms":{"get":{"operationId":"rooms_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/room_id":{"get":{"operationId":"parent_memberships_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/memberships":{"get":{"operationId":"memberships_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/user_id":{"get":{"operationId":"parent_memberships_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/memberships":{"get":{"operationId":"memberships_by_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/room_id":{"get":{"operationId":"parent_messages_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/messages":{"get":{"operationId":"messages_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/creator_id":{"get":{"operationId":"parent_messages_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/messages":{"get":{"operationId":"messages_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/directs/{id}/relationships/room_id":{"get":{"operationId":"parent_directs_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/directs":{"get":{"operationId":"directs_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1directs/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}}}"## }
 
 @derive(std.Json, sql.Row)
 pub struct User {
@@ -158,12 +168,16 @@ pub struct Room {
     pub id: i64,
     pub r#name: str,
     pub r#creator_id: i64,
+    pub r#visibility: str,
+    pub r#label: str,
 }
 
 @derive(std.Json)
 pub struct DraftRoom {
     pub r#name: str,
     pub r#creator_id: i64,
+    pub r#visibility: str,
+    pub r#label: str,
 }
 
 // Domain operations have no HTTP dependency.
@@ -178,10 +192,12 @@ pub fn find_rooms(id: i64) -> Option<Room> needs { sql.Db } fails { sql.Error } 
 pub fn save_rooms(id: Option<i64>, input: DraftRoom) -> Option<Room> needs { sql.Db } fails { sql.Error } {
     let v_name = input.r#name.clone()
     let v_creator_id = input.r#creator_id
+    let v_visibility = input.r#visibility.clone()
+    let v_label = input.r#label.clone()
     if id is .Some(key) {
-        return sql"UPDATE [rooms] SET [name] = $v_name, [creator_id] = $v_creator_id WHERE id = $key RETURNING *".returning_opt<Room>()?
+        return sql"UPDATE [rooms] SET [name] = $v_name, [creator_id] = $v_creator_id, [visibility] = $v_visibility, [label] = $v_label WHERE id = $key RETURNING *".returning_opt<Room>()?
     }
-    .Some(sql"INSERT INTO [rooms]([name], [creator_id]) VALUES($v_name, $v_creator_id) RETURNING *".returning_one<Room>()?)
+    .Some(sql"INSERT INTO [rooms]([name], [creator_id], [visibility], [label]) VALUES($v_name, $v_creator_id, $v_visibility, $v_label) RETURNING *".returning_one<Room>()?)
 }
 
 pub fn delete_rooms(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -207,7 +223,7 @@ priv fn handle_rooms(req: http.Request, action: u32) -> http.Response
         return http.Response.empty(204)
     }
     let input = std.json.decode_bytes<DraftRoom>(req.body_bytes())
-        ?? return http.Response.error_json(400, "invalid_body", "Expected name:string, creator_id:User")
+        ?? return http.Response.error_json(400, "invalid_body", "Expected name:string, creator_id:User, visibility:string, label:string")
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_rooms(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -220,7 +236,7 @@ test "Room resource lifecycle" {
         let router = http.Router.compile(endpoints().view_of())?
         provide { RainApp } {
             assert request(router, "POST", "/users", r#"{"name":"Rain"}"#).contains(" 201 ")
-            let body = r#"{"name":"Rain","creator_id":1}"#
+            let body = r#"{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}"#
             assert request(router, "POST", "/rooms", "{}").contains(" 400 ")
             assert request(router, "POST", "/rooms", body).contains(" 201 ")
             assert request(router, "GET", "/rooms", "").contains(r#""id":1"#)
@@ -299,7 +315,7 @@ test "Membership resource lifecycle" {
         let router = http.Router.compile(endpoints().view_of())?
         provide { RainApp } {
             assert request(router, "POST", "/users", r#"{"name":"Rain"}"#).contains(" 201 ")
-            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}"#).contains(" 201 ")
             let body = r#"{"room_id":1,"user_id":1}"#
             assert request(router, "POST", "/memberships", "{}").contains(" 400 ")
             assert request(router, "POST", "/memberships", body).contains(" 201 ")
@@ -385,7 +401,7 @@ test "Message resource lifecycle" {
         let router = http.Router.compile(endpoints().view_of())?
         provide { RainApp } {
             assert request(router, "POST", "/users", r#"{"name":"Rain"}"#).contains(" 201 ")
-            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}"#).contains(" 201 ")
             assert request(router, "POST", "/memberships", r#"{"room_id":1,"user_id":1}"#).contains(" 201 ")
             let body = r#"{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}"#
             assert request(router, "POST", "/messages", "{}").contains(" 400 ")
@@ -395,6 +411,88 @@ test "Message resource lifecycle" {
             assert request(router, "PUT", "/messages/1", body).contains(" 200 ")
             assert request(router, "DELETE", "/messages/1", "").contains(" 204 ")
             assert request(router, "GET", "/messages/1", "").contains(" 404 ")
+        }
+    }
+}
+
+@derive(std.Json, sql.Row)
+pub struct Direct {
+    pub id: i64,
+    pub r#room_id: i64,
+    pub r#participant_key: str,
+}
+
+@derive(std.Json)
+pub struct DraftDirect {
+    pub r#room_id: i64,
+    pub r#participant_key: str,
+}
+
+// Domain operations have no HTTP dependency.
+pub fn list_directs() -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [directs] ORDER BY id LIMIT 100".query_as<Direct>()?
+}
+
+pub fn find_directs(id: i64) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [directs] WHERE id = $id".query_opt<Direct>()?
+}
+
+pub fn save_directs(id: Option<i64>, input: DraftDirect) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
+    let v_room_id = input.r#room_id
+    let v_participant_key = input.r#participant_key.clone()
+    if id is .Some(key) {
+        return sql"UPDATE [directs] SET [room_id] = $v_room_id, [participant_key] = $v_participant_key WHERE id = $key RETURNING *".returning_opt<Direct>()?
+    }
+    .Some(sql"INSERT INTO [directs]([room_id], [participant_key]) VALUES($v_room_id, $v_participant_key) RETURNING *".returning_one<Direct>()?)
+}
+
+pub fn delete_directs(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM [directs] WHERE id = $id".exec()? > 0
+}
+
+priv fn handle_directs(req: http.Request, action: u32) -> http.Response
+    needs { sql.Db } fails { sql.Error }
+{
+    if action == 0 { return http.Response.json(200, list_directs()?) }
+    let id: i64 = 0
+    if action >= 2 {
+        let .Some(raw) = req.param(0) else { return bad_id() }
+        id = std.num.parse_i64(raw) ?? 0
+        if id <= 0 { return bad_id() }
+    }
+    if action == 2 {
+        let .Some(row) = find_directs(id)? else { return missing() }
+        return http.Response.json(200, row)
+    }
+    if action == 4 {
+        if !delete_directs(id)? { return missing() }
+        return http.Response.empty(204)
+    }
+    let input = std.json.decode_bytes<DraftDirect>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected room_id:Room, participant_key:string")
+    let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
+    let .Some(saved) = save_directs(key, input)? else { return missing() }
+    http.Response.json(if action == 1 { 201 } else { 200 }, saved)
+}
+
+test "Direct resource lifecycle" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        migrate()?
+        let router = http.Router.compile(endpoints().view_of())?
+        provide { RainApp } {
+            assert request(router, "POST", "/users", r#"{"name":"Rain"}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}"#).contains(" 201 ")
+            assert request(router, "POST", "/memberships", r#"{"room_id":1,"user_id":1}"#).contains(" 201 ")
+            assert request(router, "POST", "/messages", r#"{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}"#).contains(" 201 ")
+            let body = r#"{"room_id":1,"participant_key":"Rain"}"#
+            assert request(router, "POST", "/directs", "{}").contains(" 400 ")
+            assert request(router, "POST", "/directs", body).contains(" 201 ")
+            assert request(router, "GET", "/directs", "").contains(r#""id":1"#)
+            assert request(router, "GET", "/directs/1", "").contains(" 200 ")
+            assert request(router, "PUT", "/directs/1", body).contains(" 200 ")
+            assert request(router, "DELETE", "/directs/1", "").contains(" 204 ")
+            assert request(router, "GET", "/directs/1", "").contains(" 404 ")
         }
     }
 }
@@ -522,6 +620,31 @@ priv fn handle_messages_by_creator_id(req: http.Request) -> http.Response needs 
     if id <= 0 { return bad_id() }
     if find_users(id)?.is_none() { return missing() }
     http.Response.json(200, messages_by_creator_id(id)?)
+}
+
+pub fn parent_directs_room_id(row: Direct) -> Option<Room> needs { sql.Db } fails { sql.Error } {
+    find_rooms(row.r#room_id)?
+}
+
+pub fn directs_by_room_id(id: i64) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [directs] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<Direct>()?
+}
+
+priv fn handle_parent_directs_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    let .Some(row) = find_directs(id)? else { return missing() }
+    let .Some(parent) = parent_directs_room_id(row)? else { return missing() }
+    http.Response.json(200, parent)
+}
+
+priv fn handle_directs_by_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    if find_rooms(id)?.is_none() { return missing() }
+    http.Response.json(200, directs_by_room_id(id)?)
 }
 
 priv fn bad_id() -> http.Response {

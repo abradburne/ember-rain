@@ -6,6 +6,41 @@ pub struct Principal {
     pub name: str,
 }
 
+/// Only a participating owner can edit a shared audience. Fixed sets never change.
+@derive(Copy, Eq)
+pub enum Audience { Open, Restricted, Fixed }
+
+@derive(Copy)
+pub struct Access {
+    pub audience: Audience,
+    pub owner: bool,
+    pub member: bool,
+}
+
+priv fn can_manage(a: Access) -> bool { a.audience != .Fixed && a.owner && a.member }
+
+/// Stable set identity. Always include the authenticated actor and ignore repeats.
+priv fn account_set(actor: i64, selected: Vec<i64>) -> Option<Vec<i64>> {
+    if actor <= 0 || selected.len() > 256 { return .None }
+    let ids: Vec<i64> = [actor]
+    for id in selected {
+        if id <= 0 { return .None }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids.sort()
+    .Some(move ids)
+}
+
+test "scope and account set normalization" {
+    assert account_set(1,[3,2,2]) == account_set(3,[1,2])
+    assert account_set(1,[2]) != account_set(1,[2,3])
+    assert account_set(1,[-1]).is_none()
+    let hidden = Access { audience: .Restricted, owner: false, member: false }
+    assert !can_manage(hidden)
+    let pair = Access { audience: .Fixed, owner: true, member: true }
+    assert !can_manage(pair)
+}
+
 @derive(std.Json)
 priv struct Credentials {
     name: str,
@@ -128,6 +163,8 @@ priv fn guarded(req: http.Request, token: str) -> http.Response needs { sql.Db, 
 }
 
 priv struct Watch {
+    personal: bool,
+    account: i64,
     token: str,
     topic: i64,
 }
@@ -144,6 +181,7 @@ priv struct Peer {
 
 pub service Live {
     fn publish(topic: i64)
+    fn notify(account: i64)
     fn revoke(token: str)
     fn admit() -> bool
     fn reserve(id: http.ConnId, move watch: Watch) -> bool
@@ -153,7 +191,8 @@ pub service Live {
 
 priv fn subscribed(w: Watch) -> bool needs { sql.Db, std.sys.Clock } {
     let .Some(user) = principal(w.token) ?? return false else { return false }
-    web_subscribe(user, w.topic) ?? false
+    if user.id != w.account { return false }
+    w.personal || (web_subscribe(user, w.topic) ?? false)
 }
 
 priv fn pump_peer(mut p: Peer, now: u64, t: http.SocketTransport) -> bool needs { std.sys.Net, std.sys.Clock, sql.Db } {
@@ -219,7 +258,14 @@ priv layer LiveHub: Live needs { std.sys.Net, std.sys.Clock, sql.Db } {
     }
     fn publish(topic: i64) {
         state.with { s =>
-            for p in mut s.peers { if p.watch.topic == topic { p.dirty = true } }
+            for p in mut s.peers { if !p.watch.personal && p.watch.topic == topic { p.dirty = true } }
+        }
+    }
+    fn notify(account: i64) {
+        state.with { s =>
+            for p in mut s.peers {
+                if p.watch.personal && p.watch.account == account { p.dirty = true }
+            }
         }
     }
     fn revoke(token: str) {
@@ -276,9 +322,14 @@ priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Ran
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { error }
         else if socket {
-            let watch = Watch { token: token.clone(), topic: std.num.parse_i64(req.param(0) ?? "") ?? -1 }
+            let raw = req.param(0) ?? ""
+            let account = match principal(token) ?? .None {
+                .Some(actor) => actor.id,
+                .None => 0,
+            }
+            let watch = Watch { token: token.clone(), account, personal: raw == "me", topic: std.num.parse_i64(raw) ?? -1 }
             let key = req.header("sec-websocket-key") ?? ""
-            if req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
+            if account > 0 && (watch.personal || watch.topic >= 0) && req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
                 && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
                 return .UpgradeDetach
@@ -309,6 +360,47 @@ priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, s
             reactor.dispatch_stream_service_sockets(transport,router,cache.now())?
             Live.pump()
         }
+    }
+}
+
+
+// In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
+// Host/origin checks and WebSocket framing are tested against the listening server.
+priv layer PolicyTest: http.App needs { http.StreamApp, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.StreamApp.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        return guarded(req,session_key(req))
+    }
+}
+
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, LiveHub, RainStream, PolicyTest }
+
+priv fn test_session(name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    let id = signup(name,nonce()?,"fixture")?
+    let raw = nonce()?
+    let token = std.enc.hex_32(std.crypto.sha256(raw))
+    let expires = web_now() + 3600
+    let _ = sql"INSERT INTO rain_sessions(token,account_id,expires) VALUES($token,$id,$expires)".exec()?
+    "rain_session=$raw"
+}
+
+priv fn as_user(cookie: str, method: http.Method, path: str, body: str = "") -> http.TestRes needs { http.App } {
+    let req = http.TestReq.new(method,path).header("Cookie",cookie)
+    if !body.is_empty() { return http.call_req(req.header("Content-Type","application/json").body_text(body)) }
+    http.call_req(req)
+}
+
+test "policy adapter rejects anonymous access and revokes real sessions" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Sample")?
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+        assert as_user(cookie,.Post,"/auth/logout").status == 204
+        assert as_user(cookie,.Get,"/auth/me").status == 401
     }
 }
 

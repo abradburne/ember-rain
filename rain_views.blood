@@ -31,28 +31,51 @@ textarea{flex:1;resize:vertical;outline-color:#ef9266}dialog{border:0;border-rad
 input{border:1px solid #c7bcbf;flex:1}dialog h2{margin-bottom:16px}#notice{padding:0 5%;color:#973927}
 #empty{text-align:center;padding:12vh 10%;color:#736878}#empty h2{color:#372c40;margin-bottom:8px}
 @media(max-width:680px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}aside{padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:5px}h1,aside footer,aside label{margin:0;padding:0}aside label,svg{display:none}nav{grid-row:2;grid-column:1/-1;display:flex;overflow:auto}nav button{white-space:nowrap;width:auto}aside footer{grid-area:1/2}#identity{font-size:13px}aside button,aside select{font-size:13px;padding:6px}header{padding:10px 5%}#compose{margin-bottom:10px}}
+[hidden]{display:none!important}
+.group{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
+.group button{width:32px;height:32px;padding:0;font-size:22px;line-height:1}
+nav button[data-kind=closed]:before{content:'◆';font-size:12px}nav button[data-kind=direct]:before{content:'@'}
+#details{font-size:13px;flex-shrink:0;background:#f1e9de;color:#413647}
+#identity{display:block;margin:0 10px 12px}#channels{overflow:auto}
+dialog{width:min(450px,95vw);max-height:90dvh}dialog form{display:grid;gap:14px}
+dialog label{color:#423949;text-transform:none;letter-spacing:0;font-size:14px;margin:0}
+dialog input:not([type=checkbox]),dialog select{display:block;width:100%;margin-top:5px;font:inherit}
+#people{overflow:auto;max-height:29vh;margin-top:6px}
+#people label{display:flex;gap:10px;padding:7px;align-items:center;font-weight:500;overflow-wrap:anywhere}
+#people input{accent-color:#5d4667;flex:none;width:18px;height:18px}#people label:hover{background:#f3f0f4}
+#warning{font-size:13px;color:#754226;background:#fff3e8;padding:9px;border-radius:8px}
+#actions{display:flex;justify-content:end;gap:10px}#cancel{background:#f4eef2}
+#members{display:block;overflow-wrap:anywhere}dialog [role=alert]{color:#933322}
+@media(max-width:680px){#channels{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center}#channels nav{flex:1 0 65%;display:flex;gap:4px}#channels nav button{flex:none;margin:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}#channels .group{margin:0;width:33%;padding-right:6px}.group label{display:block;font-size:10px;margin:0;letter-spacing:0}#identity{display:inline;margin:0 6px 0 0}#logout{width:auto;margin:0}footer{text-align:right}#details{font-size:12px;padding:8px}h2{font-size:18px}#members{max-height:40px;overflow:auto}}
 </style></head>
 <body><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
-<label>Rooms</label><nav id="rooms"></nav><button id="create">＋ New room</button>
+<div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms"></nav>
+<div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages"></nav></div>
 <footer><label>Signed in</label><b id="identity">"#####)
     html.push(view_escape(v_name))
     html.push(r#####"</b><button id="logout">Sign out</button></footer></aside>
-<section><header><div><h2 id="title">Welcome to Ember</h2><small id="members">Connecting…</small></div><button hidden id="join">Join room</button></header>
+<section><header><div><h2 id="title">Welcome to Ember</h2><small id="members">Connecting…</small></div><button hidden id="details">Edit room</button></header>
 <div id="feed" role="log" aria-live="polite"></div>
 <div><p id="notice" role="status"></p><form id="compose"><textarea rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button>Send ↑</button></form></div></section></main>
-<dialog><h2></h2><form><input required maxlength="48" aria-label="Name" placeholder="Name"><button>Create</button><button type="button">Cancel</button></form><p role="alert"></p></dialog>
+<dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
+<label id="nameField">Room name<input id="name" required maxlength="48" autocomplete="off" placeholder="e.g. Design"></label>
+<label id="kindField">Who can read this room?<select id="kind"><option value="open">Everyone · Open room</option><option value="closed">Selected people · Private room</option></select></label>
+<div id="picker"><label>People</label><small> · You’re included</small><div id="people"></div></div>
+<p id="warning"></p><p role="alert"></p>
+<div id="actions"><button type="button" id="cancel">Cancel</button><button id="save">Create</button></div></form></dialog>
 <script>
 const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
+let selectedRoom=null,editing=null,direct=false
 let me=0,room=Number(sessionStorage.emberRoom),version=0,active=0,last='',stopped=false
 const sockets=new Map()
 const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
 function warn(error){$('#notice').textContent=error.message}
-async function api(path,data){
-  const res=await fetch('/'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+async function api(path,data,method='POST'){
+  const res=await fetch('/'+path,data?{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
-  if(!res.ok)throw Error(value.message||'Request failed')
+  if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status})
   return value
 }
 function watch(topic){
@@ -63,8 +86,9 @@ function watch(topic){
   ws.onclose=()=>{
     if(stopped||sockets.get(topic)!==ws)return
     sockets.delete(topic)
+    if(active===topic){active=0;feed.replaceChildren();box.disabled=true;last=''}
     setTimeout(async()=>{
-      try{await api('auth/me');if(topic===0||active===topic)watch(topic)}
+      try{await api('auth/me');if(topic===0||topic==="me")watch(topic);await refresh()}
       catch(e){if(!stopped){warn(e);setTimeout(()=>watch(topic),4000)}}
     },1200)
   }
@@ -74,45 +98,97 @@ function select(id){
   refresh().catch(warn)
 }
 $('#logout').onclick=async()=>{try{await api('auth/logout',{});stopped=true;location.replace('/')}catch(e){warn(e)}}
-$('#create').onclick=()=>{$('dialog h2').textContent='New room';$('dialog p').textContent='';$('input').value='';modal.showModal()}
-$('dialog button[type=button]').onclick=()=>modal.close()
+function updatePicker(){
+  const isOpen=!direct&&$('#kind').value==='open'
+  $('#picker').hidden=isOpen
+  $('#warning').textContent=direct?'The people in a direct conversation are fixed. Choose a different group to start another thread.':
+    isOpen?'Everyone, including future users, can read the entire history.':'Only selected people can read this room, including earlier messages.'
+}
+$('#kind').onchange=updatePicker
+async function roomDialog(mode){
+  editing=mode==='edit'?selectedRoom:null
+  direct=mode==='direct'
+  $('#nameField').hidden=$('#kindField').hidden=direct
+  $('#name').required=!direct
+  $('#name').value=editing?.name||''
+  $('#kind').value=editing?.visibility||'open'
+  $('#heading').textContent=direct?'New direct message':editing?'Edit room':'New room'
+  $('#save').textContent=direct?'Open conversation':editing?'Save changes':'Create'
+  $('dialog [role=alert]').textContent=''
+  const [users,members]=await Promise.all([api('users'),editing?api('rooms/'+editing.id+'/memberships'):[]])
+  $('#people').replaceChildren(...users.filter(u=>u.id!==me).map(u=>{
+    const label=el('label',''),input=document.createElement('input')
+    input.type='checkbox';input.value=u.id;input.checked=members.some(m=>m.user_id===u.id)
+    label.append(input,el('span',u.name));return label
+  }))
+  updatePicker();modal.showModal()
+}
+$('#create').onclick=()=>roomDialog('new').catch(warn)
+$('#dm').onclick=()=>roomDialog('direct').catch(warn)
+$('#details').onclick=()=>roomDialog('edit').catch(warn)
+$('#cancel').onclick=()=>modal.close()
 $('dialog form').onsubmit=async e=>{
   e.preventDefault()
-  try{const r=await api('rooms',{name:$('input').value.trim()});modal.close();select(r.id)}
-  catch(e){$('dialog p').textContent=e.message}
+  const user_ids=Array.from(document.querySelectorAll('#people input:checked'),x=>Number(x.value))
+  const visibility=$('#kind').value
+  if(editing?.visibility==='closed'&&visibility==='open'&&!confirm('Make all previous messages visible to everyone?'))return
+  $('#save').disabled=true
+  try{
+    const r=direct?await api('directs',{user_ids}):await api(editing?'rooms/'+editing.id:'rooms',
+      {name:$('#name').value.trim(),visibility,user_ids:visibility==='closed'?user_ids:[]},editing?'PUT':'POST')
+    modal.close();select(r.id)
+  }catch(e){$('dialog [role=alert]').textContent=e.message}
+  finally{$('#save').disabled=false}
 }
-$('#join').onclick=async()=>{try{await api('memberships',{room_id:room});await refresh()}catch(e){warn(e)}}
 async function refresh(){
   const ticket=++version
   const [users,rooms]=await Promise.all([api('users'),api('rooms')])
   if(ticket!==version)return
   const person=id=>users.find(x=>x.id===id)?.name||'User '+id
-  if(!rooms.some(x=>x.id===room))room=rooms[0]?.id||0
+  if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
+  if(!rooms.some(x=>x.id===room)){
+    room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
+  }
   sessionStorage.emberRoom=room
-  const members=room?await api('rooms/'+room+'/memberships'):[]
-  if(ticket!==version)return
-  const joined=members.some(x=>x.user_id===me)
-  if(active&&(!joined||active!==room)){
+  if(active&&active!==room){
     const old=sockets.get(active);sockets.delete(active);old?.close();active=0
   }
-  if(joined){active=room;watch(room)}
-  const posts=joined?await api('rooms/'+room+'/messages'):[]
+  if(room){active=room;watch(room)}
+  let members=[],posts=[]
+  if(room){
+    try{[members,posts]=await Promise.all([api('rooms/'+room+'/memberships'),api('rooms/'+room+'/messages')])}
+    catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';return refresh()}throw e}
+  }
   if(ticket!==version)return
-  $('#rooms').replaceChildren(...rooms.map(x=>{
+  selectedRoom=rooms.find(x=>x.id===room)
+  const joined=!!selectedRoom
+  const button=x=>{
     const b=el('button',x.name);b.className=x.id===room?'active':''
+    b.dataset.kind=x.visibility;b.title=x.visibility==='closed'?'Private room':x.name
+    if(x.id===room)b.setAttribute('aria-current','page')
     b.onclick=()=>select(x.id);return b
-  }))
-  $('#title').textContent=room?'# '+rooms.find(x=>x.id===room).name:'Welcome to Ember'
-  $('#members').textContent=members.map(x=>person(x.user_id)).join(' · ')||'Local workspace'
-  $('#join').hidden=!room||joined
+  }
+  $('#rooms').replaceChildren(...rooms.filter(x=>x.visibility!=='direct').map(button))
+  $('#directs').replaceChildren(...rooms.filter(x=>x.visibility==='direct').map(button))
+  const current=$('nav button.active')
+  if(current&&current.parentElement.scrollWidth>current.parentElement.clientWidth){
+    const nav=current.parentElement
+    nav.scrollLeft+=current.getBoundingClientRect().left-nav.getBoundingClientRect().left
+  }
+  $('#title').textContent=selectedRoom?.name||'Welcome to Ember'
+  const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
+  $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
+  $('#details').hidden=!selectedRoom?.manage
   box.disabled=$('#compose button').disabled=!joined
+  box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
+  $('#notice').textContent=''
   const key=JSON.stringify([room,joined,users,posts])
   if(last===key)return
   const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
   last=key;feed.replaceChildren()
   if(!posts.length){
     const d=el('div','');d.id='empty'
-    d.append(el('h2',!room?'Make a room':joined?'Start the conversation':'Join this room'),el('p',!room?'Create a room to start chatting.':joined?'Messages in this room will appear here.':'Join to read and send messages.'))
+    d.append(el('h2',!room?'Start a conversation':'Start the conversation'),el('p',!room?'Use + to create a room or send a direct message.':'Send the first message here.'))
     feed.append(d)
   }
   for(const post of posts.reverse()){
@@ -124,14 +200,14 @@ async function refresh(){
 }
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
 $('#compose').onsubmit=async e=>{
-  e.preventDefault();const body=box.value.trim()
+  e.preventDefault();const body=box.value.trim(),to=room
   if(!body||box.disabled)return
   box.value=''
   try{await api('messages',{room_id:room,body});$('#notice').textContent='';last='';await refresh()}
-  catch(err){box.value=body;warn(err)}
+  catch(err){if(room===to)box.value=body;warn(err)}
 }
 box.disabled=true
-api('auth/me').then(user=>{me=user.id;watch(0);return refresh()}).catch(warn)
+api('auth/me').then(user=>{me=user.id;watch(0);watch('me');return refresh()}).catch(warn)
 </script></body></html>
 "#####)
     html
@@ -178,6 +254,39 @@ priv fn web_contract() -> str { r#####"{
         "type": "apiKey",
         "in": "cookie",
         "name": "rain_session"
+      }
+    },
+    "schemas": {
+      "Conversation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "open",
+              "closed",
+              "direct"
+            ]
+          },
+          "creator_id": {
+            "type": "integer"
+          },
+          "manage": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "visibility",
+          "creator_id",
+          "manage"
+        ]
       }
     }
   },
@@ -317,11 +426,19 @@ priv fn web_contract() -> str { r#####"{
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "const": "me"
+                }
+              ]
             }
           }
         ],
-        "description": "WebSocket upgrade. Receive changed events, then fetch updated data over HTTP. Topic 0 is the directory. Other topics are joined room IDs."
+        "description": "0 watches the open directory. me receives private changes for this account. A positive room id requires membership. Refetch on changed events."
       }
     },
     "/users": {
@@ -345,7 +462,17 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "list_rooms",
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Conversation"
+                  }
+                }
+              }
+            }
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -353,7 +480,8 @@ priv fn web_contract() -> str { r#####"{
           "403": {
             "description": "Denied by policy or origin"
           }
-        }
+        },
+        "description": "Only rooms and direct conversations of the current user. Direct names show other participants."
       },
       "post": {
         "operationId": "create_rooms",
@@ -366,10 +494,27 @@ priv fn web_contract() -> str { r#####"{
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "closed"
+                    ]
+                  },
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
                   }
                 },
                 "required": [
-                  "name"
+                  "name",
+                  "visibility"
                 ]
               }
             }
@@ -377,41 +522,14 @@ priv fn web_contract() -> str { r#####"{
         },
         "responses": {
           "201": {
-            "description": "Success"
-          },
-          "401": {
-            "description": "Sign in required or invalid credentials"
-          },
-          "403": {
-            "description": "Denied by policy or origin"
-          }
-        }
-      }
-    },
-    "/memberships": {
-      "post": {
-        "operationId": "create_memberships",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "room_id": {
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "room_id"
-                ]
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
               }
             }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Success"
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -419,7 +537,8 @@ priv fn web_contract() -> str { r#####"{
           "403": {
             "description": "Denied by policy or origin"
           }
-        }
+        },
+        "description": "Open rooms include everyone. Closed rooms grant access only to the creator and selected accounts."
       }
     },
     "/messages": {
@@ -510,6 +629,123 @@ priv fn web_contract() -> str { r#####"{
             }
           }
         ]
+      }
+    },
+    "/rooms/{id}": {
+      "put": {
+        "operationId": "reviseRoom",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "visibility": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "closed"
+                    ]
+                  },
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
+                  }
+                },
+                "required": [
+                  "name",
+                  "visibility"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the creator, not a member, or a fixed conversation"
+          }
+        },
+        "description": "Creator only. Replace the selected audience and name. Opening a room exposes all history to everyone. Directs cannot be revised.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    },
+    "/directs": {
+      "post": {
+        "operationId": "openDirect",
+        "description": "Find or create a conversation for this exact participant set. Empty user_ids opens a self conversation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "user_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "maxItems": 256,
+                    "description": "Account IDs. The server includes the current user and ignores duplicates."
+                  }
+                },
+                "required": [
+                  "user_ids"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "409": {
+            "description": "Unknown participant"
+          },
+          "422": {
+            "description": "Invalid selection"
+          }
+        }
       }
     }
   }
