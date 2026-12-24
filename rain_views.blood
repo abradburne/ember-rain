@@ -7,36 +7,51 @@ pub struct Markup { pub html: str = "" }
 pub fn Markup.append(mut output: Markup, child: Markup) { output.html.push(child.html) }
 
 priv fn view_escape(value: str) -> str {
-    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+    let output = http.HtmlBuf.with_capacity(value.len())
+    output.text(value)
+    output.finish().into_str()
 }
 
 priv fn view_alert(v_count: str, v_id: str, v_room: str) -> Markup {
-    let html = ""
-    html.push(r#####"<li><button type="button"><span hidden>"#####)
-    html.push(view_escape(v_id))
-    html.push(r#####"</span><strong>"#####)
-    html.push(view_escape(v_room))
-    html.push(r#####"</strong> · "#####)
-    html.push(view_escape(v_count))
-    html.push(r#####" new</button></li>
+    let html = http.HtmlBuf.with_capacity(86u64 + v_id.len() + v_room.len() + v_count.len())
+    append_view_alert(mut html, v_count, v_id, v_room)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_alert(mut html: http.HtmlBuf, v_count: str, v_id: str, v_room: str) {
+    html.raw(r#####"<li><button type="button"><span hidden>"#####)
+    html.text(v_id)
+    html.raw(r#####"</span><strong>"#####)
+    html.text(v_room)
+    html.raw(r#####"</strong> · "#####)
+    html.text(v_count)
+    html.raw(r#####" new</button></li>
 "#####)
-    Markup { html }
 }
 
 priv fn view_byline(v_name: str, v_sent: str) -> Markup {
-    let html = ""
-    html.push(r#####"<b>"#####)
-    html.push(view_escape(v_name))
-    html.push(r#####"</b><small hidden>"#####)
-    html.push(view_escape(v_sent))
-    html.push(r#####"</small>
+    let html = http.HtmlBuf.with_capacity(30u64 + v_name.len() + v_sent.len())
+    append_view_byline(mut html, v_name, v_sent)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_byline(mut html: http.HtmlBuf, v_name: str, v_sent: str) {
+    html.raw(r#####"<b>"#####)
+    html.text(v_name)
+    html.raw(r#####"</b><small hidden>"#####)
+    html.text(v_sent)
+    html.raw(r#####"</small>
 "#####)
-    Markup { html }
 }
 
 priv fn view_chat(v_compose: Markup, v_directs: Markup, v_feed: Markup, v_logout: Markup, v_name: str, v_rooms: Markup, v_title: str) -> Markup {
-    let html = ""
-    html.push(r#####"<style>
+    let html = http.HtmlBuf.with_capacity(9966u64 + v_rooms.html.len() + v_directs.html.len() + v_name.len() + v_logout.html.len() + v_title.len() + v_feed.html.len() + v_compose.html.len())
+    append_view_chat(mut html, v_compose, v_directs, v_feed, v_logout, v_name, v_rooms, v_title)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_chat(mut html: http.HtmlBuf, v_compose: Markup, v_directs: Markup, v_feed: Markup, v_logout: Markup, v_name: str, v_rooms: Markup, v_title: str) {
+    html.raw(r#####"<style>
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui;color:#292634;background:#fffcf6}
 main{display:grid;grid-template-columns:248px 1fr;height:100dvh}aside{background:#292434;color:#fffbef;padding:26px 16px;display:flex;flex-direction:column;overflow:auto}
 h1{font-size:25px;letter-spacing:-1px;margin:0 9px 32px;display:flex;align-items:center;gap:10px}svg{width:30px;height:35px}
@@ -106,25 +121,25 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 @media(max-width:680px){#find{width:auto;margin:0;grid-column:1;grid-row:1}#finder{padding:12px}#searchForm button{padding:8px}}
 </style><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
 <button id="find" popovertarget="finder" hidden>Search chats</button><details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">"#####)
-    html.push(v_rooms.html)
-    html.push(r#####"</nav>
+    html.raw(v_rooms.html)
+    html.raw(r#####"</nav>
 <div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages">"#####)
-    html.push(v_directs.html)
-    html.push(r#####"</nav></div>
+    html.raw(v_directs.html)
+    html.raw(r#####"</nav></div>
 <footer><label>Signed in</label><b id="identity">"#####)
-    html.push(view_escape(v_name))
-    html.push(r#####"</b>"#####)
-    html.push(v_logout.html)
-    html.push(r#####"</footer></aside>
+    html.text(v_name)
+    html.raw(r#####"</b>"#####)
+    html.raw(v_logout.html)
+    html.raw(r#####"</footer></aside>
 <section><header><div><h2 id="title">"#####)
-    html.push(view_escape(v_title))
-    html.push(r#####"</h2><small id="members"></small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
+    html.text(v_title)
+    html.raw(r#####"</h2><small id="members"></small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
 <div id="feed" role="log" aria-live="polite">"#####)
-    html.push(v_feed.html)
-    html.push(r#####"</div>
+    html.raw(v_feed.html)
+    html.raw(r#####"</div>
 <div><p id="notice" role="status"></p><button id="pauseFile" hidden>Pause upload</button>"#####)
-    html.push(v_compose.html)
-    html.push(r#####"</div></section></main>
+    html.raw(v_compose.html)
+    html.raw(r#####"</div></section></main>
 <dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
 <label id="nameField">Room name<input id="name" required maxlength="48" autocomplete="off" placeholder="e.g. Design"></label>
 <label id="kindField">Who can read this room?<select id="kind"><option value="open">Everyone · Open room</option><option value="closed">Selected people · Private room</option></select></label>
@@ -137,59 +152,74 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 <div id="results"></div></div>
 <div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 32 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
 "#####)
-    Markup { html }
 }
 
 priv fn view_compose(v_csrf: Markup, v_room: Markup) -> Markup {
-    let html = ""
-    html.push(r#####"<form id="compose" action="/messages" method="post">"#####)
-    html.push(v_csrf.html)
-    html.push(r#####""#####)
-    html.push(v_room.html)
-    html.push(r#####"<input id="fileInput" type="file" hidden><textarea name="body" rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button type="submit">Send ↑</button><button id="attach" type="button" aria-label="Attach file" title="Attach a file up to 2 MiB" hidden>+</button></form>
+    let html = http.HtmlBuf.with_capacity(372u64 + v_csrf.html.len() + v_room.html.len())
+    append_view_compose(mut html, v_csrf, v_room)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_compose(mut html: http.HtmlBuf, v_csrf: Markup, v_room: Markup) {
+    html.raw(r#####"<form id="compose" action="/messages" method="post">"#####)
+    html.raw(v_csrf.html)
+    html.raw(v_room.html)
+    html.raw(r#####"<input id="fileInput" type="file" hidden><textarea name="body" rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button type="submit">Send ↑</button><button id="attach" type="button" aria-label="Attach file" title="Attach a file up to 2 MiB" hidden>+</button></form>
 "#####)
-    Markup { html }
 }
 
 priv fn view_divider() -> Markup {
-    let html = ""
-    html.push(r#####"<div id="divider">New messages</div>
+    let html = http.HtmlBuf.with_capacity(37u64)
+    append_view_divider(mut html)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_divider(mut html: http.HtmlBuf) {
+    html.raw(r#####"<div id="divider">New messages</div>
 "#####)
-    Markup { html }
 }
 
 priv fn view_empty(v_hint: str, v_title: str) -> Markup {
-    let html = ""
-    html.push(r#####"<div id="empty"><h2>"#####)
-    html.push(view_escape(v_title))
-    html.push(r#####"</h2><p>"#####)
-    html.push(view_escape(v_hint))
-    html.push(r#####"</p></div>
+    let html = http.HtmlBuf.with_capacity(39u64 + v_title.len() + v_hint.len())
+    append_view_empty(mut html, v_hint, v_title)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
+    html.raw(r#####"<div id="empty"><h2>"#####)
+    html.text(v_title)
+    html.raw(r#####"</h2><p>"#####)
+    html.text(v_hint)
+    html.raw(r#####"</p></div>
 "#####)
-    Markup { html }
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = ""
-    html.push(r#####"<!doctype html>
+    let html = http.HtmlBuf.with_capacity(18926u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_layout(mut html: http.HtmlBuf, v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) {
+    html.raw(r#####"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>"#####)
-    html.push(view_escape(v_title))
-    html.push(r#####"</title>
+    html.text(v_title)
+    html.raw(r#####"</title>
 <style>
 #rain-page{display:contents}
 #rain-flash{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#41344d;color:white;padding:10px 18px;border-radius:12px;z-index:30;box-shadow:0 4px 20px #231a2c22;font:14px system-ui;max-width:90vw;overflow-wrap:anywhere}
 #rain-flash:empty{display:none}
 </style></head><body>
 <div id="rain-flash" role="status" aria-live="polite">"#####)
-    html.push(view_escape(v_flash))
-    html.push(r#####"</div>
+    html.text(v_flash)
+    html.raw(r#####"</div>
 <div id="rain-page">"#####)
-    html.push(v_content.html)
-    html.push(r#####"</div>
+    html.raw(v_content.html)
+    html.raw(r#####"</div>
 "#####)
-    html.push(v_runtime.html)
-    html.push(r#####"
+    html.raw(v_runtime.html)
+    html.raw(r#####"
 <script>
 if(document.querySelector("#feed")){
 const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
@@ -462,10 +492,8 @@ async function drainRefreshes(){
 }
 async function paintRooms(retry=true){
   const ticket=++version
-  const [users,rooms]=await Promise.all([api('users'),api('rooms')])
+  const rooms=await api('rooms')
   if(ticket!==version)return
-  const people=new Map(users.map(x=>[x.id,x.name]))
-  const person=id=>people.get(id)||'User '+id
   if(finder.matches(':popover-open')&&Array.from(results.querySelectorAll('[data-room]')).some(b=>!rooms.some(x=>x.id===Number(b.dataset.room))))closeSearch()
   if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
@@ -528,7 +556,7 @@ async function paintRooms(retry=true){
   }
   $('#title').textContent=selectedRoom?.name||'Welcome to Ember'
   const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
-  $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
+  $('#members').textContent=room?kind+' · '+members.map(x=>x.name).join(', '):'Local workspace'
   $('#details').hidden=!selectedRoom?.manage
   box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
@@ -587,35 +615,47 @@ watch(room);refresh().catch(warn)
 </script>
 </body></html>
 "#####)
-    Markup { html }
 }
 
 priv fn view_logout(v_csrf: Markup) -> Markup {
-    let html = ""
-    html.push(r#####"<form method="post" action="/auth/logout" data-rain-form data-redirect="/">"#####)
-    html.push(v_csrf.html)
-    html.push(r#####"<button id="logout">Sign out</button></form>"#####)
-    Markup { html }
+    let html = http.HtmlBuf.with_capacity(119u64 + v_csrf.html.len())
+    append_view_logout(mut html, v_csrf)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_logout(mut html: http.HtmlBuf, v_csrf: Markup) {
+    html.raw(r#####"<form method="post" action="/auth/logout" data-rain-form data-redirect="/">"#####)
+    html.raw(v_csrf.html)
+    html.raw(r#####"<button id="logout">Sign out</button></form>"#####)
 }
 
 priv fn view_message(v_body: str, v_byline: Markup, v_file: Markup, v_id: str) -> Markup {
-    let html = ""
-    html.push(r#####"<article><span hidden class="message-id">"#####)
-    html.push(view_escape(v_id))
-    html.push(r#####"</span><i aria-hidden="true">✦</i><div>"#####)
-    html.push(v_byline.html)
-    html.push(r#####"<p>"#####)
-    html.push(view_escape(v_body))
-    html.push(r#####"</p>"#####)
-    html.push(v_file.html)
-    html.push(r#####"</div></article>
+    let html = http.HtmlBuf.with_capacity(106u64 + v_id.len() + v_byline.html.len() + v_body.len() + v_file.html.len())
+    append_view_message(mut html, v_body, v_byline, v_file, v_id)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_message(mut html: http.HtmlBuf, v_body: str, v_byline: Markup, v_file: Markup, v_id: str) {
+    html.raw(r#####"<article><span hidden class="message-id">"#####)
+    html.text(v_id)
+    html.raw(r#####"</span><i aria-hidden="true">✦</i><div>"#####)
+    html.raw(v_byline.html)
+    html.raw(r#####"<p>"#####)
+    html.text(v_body)
+    html.raw(r#####"</p>"#####)
+    html.raw(v_file.html)
+    html.raw(r#####"</div></article>
 "#####)
-    Markup { html }
 }
 
 priv fn view_signin(v_csrf: Markup, v_signup: Markup) -> Markup {
-    let html = ""
-    html.push(r#####"<style>
+    let html = http.HtmlBuf.with_capacity(2019u64 + v_csrf.html.len() + v_signup.html.len() + v_csrf.html.len())
+    append_view_signin(mut html, v_csrf, v_signup)
+    Markup { html:html.finish().into_str() }
+}
+
+priv fn append_view_signin(mut html: http.HtmlBuf, v_csrf: Markup, v_signup: Markup) {
+    html.raw(r#####"<style>
 *{box-sizing:border-box}body{margin:0;min-height:100dvh;background:#292434;color:#fff;font:16px/1.5 system-ui;display:grid;place-items:center;padding:20px}
 main{width:min(100%,380px)}strong{color:#ffb280;letter-spacing:.1em}h1{font-size:38px;letter-spacing:-.05em;margin:12px 0 24px}label{display:block;margin:1em 0}
 input,button{font:inherit;border:0;border-radius:10px;padding:13px 16px;width:100%;margin-top:6px}input{background:#ffffff12;color:white;border:1px solid #ffffff20}
@@ -623,22 +663,21 @@ button{cursor:pointer;background:#ffb280;color:#292434;font-weight:650}button+bu
 summary{cursor:pointer;padding:.6em 0}details:not([open]) .back,details[open] .recover,main:has(details[open])>form{display:none}small{display:block;line-height:1.5}
 </style><main><strong>EMBER</strong><h1>Welcome back</h1>
 <form action="/auth/login" method="post" data-rain-form data-redirect="/">"#####)
-    html.push(v_csrf.html)
-    html.push(r#####"<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
+    html.raw(v_csrf.html)
+    html.raw(r#####"<label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
 <label>Password<input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
 <button value="login">Sign in</button>"#####)
-    html.push(v_signup.html)
-    html.push(r#####"<p role="alert"></p></form>
+    html.raw(v_signup.html)
+    html.raw(r#####"<p role="alert"></p></form>
 <details><summary><span class="recover">Use a recovery code</span><span class="back">Back to sign in</span></summary>
 <small>Ask an operator for a private code. It expires in 15 minutes. Resetting your password signs you out on every device.</small>
 <form action="/auth/recover" method="post" data-rain-form data-redirect="/">"#####)
-    html.push(v_csrf.html)
-    html.push(r#####"
+    html.raw(v_csrf.html)
+    html.raw(r#####"
 <label>Name<input name="name" autocomplete="username" maxlength="48" required></label>
 <label>Recovery code<input type="password" name="code" autocomplete="one-time-code" minlength="64" maxlength="64" required></label>
 <label>New password<input type="password" name="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12" required></label>
 <button>Reset password</button><p role="alert"></p></form></details></main>"#####)
-    Markup { html }
 }
 
 
@@ -1731,7 +1770,7 @@ priv fn web_contract() -> str { r#####"{
         "operationId": "room_memberships",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Current members with display names, for members only",
             "content": {
               "application/json": {
                 "schema": {
@@ -1747,12 +1786,16 @@ priv fn web_contract() -> str { r#####"{
                       },
                       "room_id": {
                         "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
                       }
                     },
                     "required": [
                       "id",
                       "user_id",
-                      "room_id"
+                      "room_id",
+                      "name"
                     ]
                   }
                 }
@@ -3147,6 +3190,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-psVhAY8NmcKJKftXWfEBQYyr0ktOt542RpZJNwQ7FSY=' 'sha256-i8dITR/D/IZ53LxhlWMzKJ0+DtUIfe+3ShLwXBe0RAs='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-4jOvUY3vr4lHHuyVeBnVLOBGR03xTYV3+fQ9iexL5l0=' 'sha256-i8dITR/D/IZ53LxhlWMzKJ0+DtUIfe+3ShLwXBe0RAs='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "ccc0c79ec7bfef0cc9b2caeffdb7c505eedb20db9c3629dcb8a54350d06dee7c"
+priv const VIEW_VERSION: str = "89deb397b34b862a520eaaf946b667cd2ff3dc6f6ef611dbdd9f981996855940"

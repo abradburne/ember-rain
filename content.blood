@@ -23,16 +23,40 @@ priv fn search_messages(account: i64, req: http.Request) -> http.Response needs 
     http.Response.json(200,results)
 }
 
+priv fn visible_history(room: i64, account: i64) -> MessageQuery {
+    let q = MessageQuery {}
+    q.eq_room_id(room)
+    q.filter(sql"EXISTS (SELECT 1 FROM memberships WHERE user_id=$account AND room_id=$room)")
+    q
+}
+
+// Limit the authorized window before looking up authors and files.
+// Restore newest-first ordering after a forward scan.
+priv fn message_page(q: MessageQuery) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    let page = q.select()
+    sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM ($page) m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id ORDER BY m.id DESC".query_as<Hit>()?
+}
+
 priv fn message_list(room: i64, account: i64, window: Window) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
-    if window is .Latest { return sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room AND EXISTS (SELECT 1 FROM memberships mm WHERE mm.user_id=$account AND mm.room_id=m.room_id) ORDER BY m.id DESC LIMIT 100".query_as<Hit>()? }
     let anchor = match window { .Before(n) => n, .After(n) => n, .Around(n) => n, .Latest => 0i64 }
-    if sql"SELECT count(*) FROM messages WHERE id=$anchor AND room_id=$room AND EXISTS (SELECT 1 FROM memberships WHERE user_id=$account AND room_id=$room)".scalar<i64>()? == 0 { return [] }
-    if window is .Before(_) { return sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room AND EXISTS (SELECT 1 FROM memberships mm WHERE mm.user_id=$account AND mm.room_id=m.room_id) AND m.id<$anchor ORDER BY m.id DESC LIMIT 100".query_as<Hit>()? }
-    let limit = if window is .After(_) { 100i64 } else { 49i64 }
-    let posts = sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room AND EXISTS (SELECT 1 FROM memberships mm WHERE mm.user_id=$account AND mm.room_id=m.room_id) AND m.id>$anchor ORDER BY m.id ASC LIMIT $limit".query_as<Hit>()?
-    posts.reverse()
+    if !(window is .Latest) {
+        let target = visible_history(room,account)
+        target.eq_id(anchor)
+        if target.count()? == 0 { return [] }
+    }
+    let rows = visible_history(room,account)
+    let forward = window is .After(_) || window is .Around(_)
+    if forward { rows.gt_id(anchor) }
+    if window is .Before(_) { rows.lt_id(anchor) }
+    rows.order_id(!forward)
+    rows.page(if window is .Around(_) { 49 } else { 100 })?
+    let posts = message_page(rows)?
     if window is .Around(_) {
-        let older = sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room AND EXISTS (SELECT 1 FROM memberships mm WHERE mm.user_id=$account AND mm.room_id=m.room_id) AND m.id<=$anchor ORDER BY m.id DESC LIMIT 51".query_as<Hit>()?
+        let prior = visible_history(room,account)
+        prior.filter(sql"id<=$anchor")
+        prior.order_id(true)
+        prior.page(51)?
+        let older = message_page(prior)?
         posts.append_move(move older)
     }
     posts

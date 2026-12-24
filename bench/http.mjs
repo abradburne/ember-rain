@@ -20,7 +20,12 @@ assert(Number.isInteger(clients) && clients >= 1 && clients <= 128)
 assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 180)
 const only = process.env.BENCH_ROUTE
 const pages = process.env.BENCH_CHECKPOINT_PAGES
-if (only) assert(['GET /chat/1','GET /rooms/1/messages','GET /attachments/1','POST /messages'].includes(only))
+const history = process.env.BENCH_HISTORY
+const lock = process.env.BENCH_LOCK_MS
+const reads = ['GET /chat/1','GET /rooms/1/messages','GET /chat/1 [visit]','GET /rooms/1/messages [fragment]']
+if (history) assert(['recent','dormant'].includes(history))
+if (lock) assert(!postgres && !history && !only && !tracing && /^[1-9][0-9]*$/.test(lock) && Number(lock) <= 2000)
+if (only) assert(reads.includes(only) || (!history && ['GET /attachments/1','POST /messages'].includes(only)))
 if (pages) assert(!postgres && /^[1-9][0-9]*$/.test(pages) && Number(pages)<=65536)
 const scratch = mkdtempSync(join(tmpdir(), 'ember-http-'))
 const db = 'ember_bench_' + randomUUID().replaceAll('-', '')
@@ -34,8 +39,8 @@ const env = { PATH: process.env.PATH, HOME: scratch, RAIN_TRACE: tracing ? '1' :
 if (pages) env.RAIN_SQLITE_CHECKPOINT_PAGES = pages
 const run = (...args) => JSON.parse(execFileSync(binary, args, { env, cwd: scratch, encoding: 'utf8' }))
 
-function call(path, body, status = 200, filename = '') {
-  const headers = { Origin: 'http://' + loopback + ':' + port, Cookie: cookie }
+function call(path, body, status = 200, filename = '', extra = {}) {
+  const headers = { Origin: 'http://' + loopback + ':' + port, Cookie: cookie, ...extra }
   const payload = filename ? body : body ? Buffer.from(JSON.stringify(body)) : null
   if (payload) {
     headers['X-CSRF-Token'] = csrf
@@ -59,6 +64,75 @@ function call(path, body, status = 200, filename = '') {
     req.on('error', fail)
     req.end(payload)
   })
+}
+
+// Bulk seed reads only. Each layout has 40k rows in the chosen room and
+// 40k in another user's private room, on top of the ordinary HTTP fixtures.
+async function seedHistory() {
+  const blocks = [1,2]
+  if (history === 'recent') blocks.reverse()
+  const inserts = blocks.map((id, batch) => `
+    WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM i WHERE x<40000)
+    INSERT INTO messages(id,room_id,creator_id,body,sent_at)
+      SELECT ${101 + batch * 40000}+x,${id},${id},'${id === 1 ? 'Benchmark message' : 'Hidden canary'}',1700000000000+x FROM i ORDER BY x;
+  `).join('')
+  const input = `
+    BEGIN;
+    INSERT INTO users(id,name) VALUES(2,'Other');
+    INSERT INTO rooms(id,name,creator_id,visibility,label) VALUES(2,'hidden',2,'closed','hidden');
+    INSERT INTO memberships(id,room_id,user_id) VALUES(2,2,2);
+    ${inserts}
+    COMMIT;
+  `
+  if (postgres) execFileSync('psql', ['-X','-q','-v','ON_ERROR_STOP=1','-d',db],
+    { env: pg, input: input + 'ANALYZE messages;' })
+  else execFileSync('sqlite3', ['-batch','-bail',env.RAIN_DB], { env, input: 'PRAGMA foreign_keys=ON;\n' + input })
+  await call('/chat/2', undefined, 403)
+  await call('/rooms/2/messages', undefined, 403)
+  const anchor = history === 'recent' ? 60000 : 20000
+  const hidden = history === 'recent' ? 20000 : 60000
+  assert.deepEqual(JSON.parse(await call('/rooms/1/messages?cursor=around:' + hidden)), [])
+  for (const [cursor, newest] of [['before',anchor-1],['after',anchor+100],['around',anchor+49]]) {
+    checkHistory(await call('/rooms/1/messages?cursor=' + cursor + ':' + anchor), newest)
+  }
+}
+
+function checkHistory(body, newest) {
+  const rows = JSON.parse(body)
+  assert.equal(rows.length, 100)
+  if (history) assert(rows.every((row, i) =>
+    row.room_id === 1 && row.id === newest - i && row.body === 'Benchmark message'))
+}
+
+// One fresh session, no pending flash. A normal read should finish before
+// this independent SQLite writer releases its reservation.
+async function readWhileWriting() {
+  await call('/chat/1')
+  const writer = spawn('sqlite3', ['-batch','-bail',env.RAIN_DB], { env, cwd: scratch })
+  await once(writer, 'spawn')
+  const done = once(writer, 'exit')
+  let timer, released = false
+  function release() {
+    if (!released && writer.stdin.writable) writer.stdin.end('ROLLBACK;\n')
+    released = true
+  }
+  try {
+    writer.stdin.write('BEGIN IMMEDIATE; SELECT 42;\n')
+    const [ack] = await once(writer.stdout, 'data', {signal: AbortSignal.timeout(5000)})
+    assert.equal(ack.toString().trim(), '42')
+    timer = setTimeout(release, Number(lock))
+    const start = performance.now()
+    const page = await call('/chat/1')
+    const elapsed = performance.now() - start
+    assert(page.includes('Benchmark message'))
+    console.log(JSON.stringify({ route:'GET /chat/1', lock_ms:Number(lock),
+      before_release:!released, elapsed_ms:Number(elapsed.toFixed(2)) }))
+  } finally {
+    clearTimeout(timer)
+    release()
+    const [code] = await done
+    assert.equal(code, 0)
+  }
 }
 
 async function measure(route, send, check) {
@@ -127,18 +201,31 @@ try {
   const original = Buffer.alloc(65536, 69)
   const file = JSON.parse(await call('/rooms/1/attachments', original, 201, 'fixture.txt'))
   for (let i = 0; i < 100; i++) await message()
-  console.log(JSON.stringify({ database: postgres ? 'postgres' : 'sqlite', clients, seconds,
+  console.log(JSON.stringify({ database: postgres ? 'postgres' : 'sqlite', clients: lock ? 1 : clients, seconds: lock ? undefined : seconds, history,
     tracing, checkpoint_pages: pages ? Number(pages) : undefined, cpu: cpus()[0].model, node: process.version, sha256: hash }))
-  await measure('GET /chat/1', () => call('/chat/1'), body => {
-    assert(body.includes('<html') && body.includes('Benchmark message'))
-  })
-  await measure('GET /rooms/1/messages', () => call('/rooms/1/messages'), body => {
-    assert.equal(JSON.parse(body).length, 100)
-  })
-  await measure('GET /attachments/1', () => call('/attachments/' + file.id), body => {
-    assert(body.equals(original))
-  })
-  await measure('POST /messages', message, body => assert(JSON.parse(body).id > 100))
+  if (lock) await readWhileWriting()
+  else {
+    if (history) await seedHistory()
+    await measure('GET /chat/1', () => call('/chat/1'), body => {
+      assert(body.includes('<html') && body.includes('Benchmark message') && !body.includes('Hidden canary'))
+    })
+    await measure('GET /rooms/1/messages', () => call('/rooms/1/messages'), body => {
+      checkHistory(body, history === 'recent' ? 80101 : 40101)
+    })
+    if (only || history) {
+      await measure('GET /chat/1 [visit]', () => call('/chat/1',undefined,200,'',{'X-Inertia':'true'}),
+        body => assert.equal(JSON.parse(body).props.room_id, 1))
+      await measure('GET /rooms/1/messages [fragment]',
+        () => call('/rooms/1/messages',undefined,200,'',{'HX-Request':'true'}),
+        body => assert(body.includes('<article>') && body.includes('Benchmark message') && !body.includes('Hidden canary')))
+    }
+    if (!history) {
+      await measure('GET /attachments/1', () => call('/attachments/' + file.id), body => {
+        assert(body.equals(original))
+      })
+      await measure('POST /messages', message, body => assert(JSON.parse(body).id > 100))
+    }
+  }
 } finally {
   agent.destroy()
   if (server?.pid && server.exitCode === null && server.signalCode === null) {

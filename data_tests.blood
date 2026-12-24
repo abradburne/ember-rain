@@ -22,6 +22,28 @@ test "typed queries bind values, order and paginate without changing count" {
     }
 }
 
+test "nested selects preserve bindings, grouped filters, ordering and limits" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        for name in ["Ana","Bob","Cat","Dee"] {
+            let _ = save_users(.None,DraftUser { name:name.clone() })?
+        }
+        let q = UserQuery {}
+        q.lt_id(4)
+        let text = "Ana' OR 1=1 --"
+        let first = 2i64
+        q.filter(sql"name=$text OR id>=$first")
+        q.order_id(true)
+        q.page(1)?
+        assert q.count()? == 2
+        let page = q.select()
+        let outer = 1i64
+        assert sql"SELECT id FROM ($page) AS visible WHERE id>$outer".scalar<i64>()? == 3
+        q.page(1,1)?
+        assert q.all()?[0].id == 2
+    }
+}
+
 test "eager loading maps parents and grouped children without widening the input" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?

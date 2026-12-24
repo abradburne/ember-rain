@@ -281,10 +281,8 @@ async function drainRefreshes(){
 }
 async function paintRooms(retry=true){
   const ticket=++version
-  const [users,rooms]=await Promise.all([api('users'),api('rooms')])
+  const rooms=await api('rooms')
   if(ticket!==version)return
-  const people=new Map(users.map(x=>[x.id,x.name]))
-  const person=id=>people.get(id)||'User '+id
   if(finder.matches(':popover-open')&&Array.from(results.querySelectorAll('[data-room]')).some(b=>!rooms.some(x=>x.id===Number(b.dataset.room))))closeSearch()
   if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
@@ -347,7 +345,7 @@ async function paintRooms(retry=true){
   }
   $('#title').textContent=selectedRoom?.name||'Welcome to Ember'
   const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
-  $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
+  $('#members').textContent=room?kind+' · '+members.map(x=>x.name).join(', '):'Local workspace'
   $('#details').hidden=!selectedRoom?.manage
   box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'

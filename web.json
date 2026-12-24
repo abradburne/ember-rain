@@ -917,7 +917,7 @@
         "operationId": "room_memberships",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Current members with display names, for members only",
             "content": {
               "application/json": {
                 "schema": {
@@ -933,12 +933,16 @@
                       },
                       "room_id": {
                         "type": "integer"
+                      },
+                      "name": {
+                        "type": "string"
                       }
                     },
                     "required": [
                       "id",
                       "user_id",
-                      "room_id"
+                      "room_id",
+                      "name"
                     ]
                   }
                 }

@@ -97,17 +97,17 @@ priv struct ChatProps { room_id: i64, account_id: i64 }
 
 priv fn timeline(id: i64, unread: i64, account: i64, window: Window) -> Markup needs { sql.Db } fails { sql.Error } {
     let posts = message_list(id,account,window)?
-    let feed = Markup {}
     if posts.is_empty() {
         if id == 0 { return view_empty("Use + to create a room or send a direct message.","Start a conversation") }
         return view_empty("Send the first message here.","Start the conversation")
     }
+    let feed = http.HtmlBuf.new()
     for i in 0..posts.len() {
         let post = posts[posts.len()-1-i]
-        if post.id == unread { feed.append(view_divider()) }
-        feed.append(view_message(post.body,view_byline(post.author,std.text.show(post.sent_at)),file_link(post.id,post.byte_size,post.body),std.text.show(post.id)))
+        if post.id == unread { append_view_divider(mut feed) }
+        append_view_message(mut feed,post.body,view_byline(post.author,std.text.show(post.sent_at)),file_link(post.id,post.byte_size,post.body),std.text.show(post.id))
     }
-    feed
+    Markup { html:feed.finish().into_str() }
 }
 
 priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -230,6 +230,14 @@ priv fn roster(room_id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Err
     query.all()?
 }
 
+@derive(std.Json,sql.Row)
+priv struct RoomMember { id: i64, user_id: i64, room_id: i64, name: str }
+
+/// Include names in the authorized room read. Recheck membership in the read itself.
+priv fn room_members(room: i64, account: i64) -> Vec<RoomMember> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id,m.user_id,m.room_id,u.name FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.room_id=$room AND EXISTS (SELECT 1 FROM memberships mine WHERE mine.room_id=$room AND mine.user_id=$account) ORDER BY m.user_id".query_as<RoomMember>()?
+}
+
 @derive(sql.Row)
 priv struct DirectName { room_id: i64, name: str }
 
@@ -349,7 +357,7 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         users.order_name()
         return http.Response.json(200,users.all()?)
     }
-    if route is .Op_room_memberships(id) { return http.Response.json(200,roster(id)?) }
+    if route is .Op_room_memberships(id) { return http.Response.json(200,room_members(id,user.id)?) }
     if route is .Op_chat(id) { return chat_page(req,user,id,csrf_field(req,""))? }
     if route is .Op_room_messages(id) {
         let window = page_window(req) ?? return invalid_input()

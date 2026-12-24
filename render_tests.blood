@@ -1,0 +1,17 @@
+namespace app
+
+test "appending a message escapes untrusted text exactly once and preserves markup" {
+    let body = "<script>'&\"漢🙂</script>"
+    let byline = view_byline("<Ada>","now")
+    let file = Markup { html: "<em>attachment</em>" }
+    let rendered = view_message(body,byline,file,"1")
+    let feed = http.HtmlBuf.new()
+    append_view_message(mut feed,body,byline,file,"1")
+    append_view_message(mut feed,body,byline,file,"1")
+    let html = feed.finish().into_str()
+    assert html == "${rendered.html}${rendered.html}"
+    assert html.contains("<p>&lt;script&gt;&#39;&amp;&quot;漢🙂&lt;/script&gt;</p>")
+    assert html.contains("&lt;Ada&gt;")
+    assert html.contains("<em>attachment</em>")
+    assert !html.contains("<script>")
+}

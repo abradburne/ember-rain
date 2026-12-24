@@ -1,7 +1,7 @@
-// rain 0.0.1 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]},{"op":"create","name":"RoomUpdate","fields":["room_id:Room","message_id:Message"]},{"op":"unique","name":"RoomUpdate","fields":["room_id"]}]
+// rain 0.0.1 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]},{"op":"create","name":"RoomUpdate","fields":["room_id:Room","message_id:Message"]},{"op":"unique","name":"RoomUpdate","fields":["room_id"]},{"op":"index","name":"Message","fields":["room_id","id"]}]
 namespace app
 
-priv const MODEL_COUNT: u64 = 14
+priv const MODEL_COUNT: u64 = 15
 
 priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {
     if sql.Db.dialect() is .Postgres {
@@ -20,6 +20,7 @@ priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {
             sql.Migration { version: 12, name: "unique_directs", up: r#"CREATE UNIQUE INDEX "rain_unique_12" ON "directs" ("room_id")"# },
             sql.Migration { version: 13, name: "create_roomupdates", up: r#"CREATE TABLE "roomupdates" (id BIGSERIAL PRIMARY KEY, "room_id" BIGINT NOT NULL REFERENCES "rooms"(id) ON DELETE RESTRICT, "message_id" BIGINT NOT NULL REFERENCES "messages"(id) ON DELETE RESTRICT); CREATE INDEX "rain_13_room_id" ON "roomupdates" ("room_id"); CREATE INDEX "rain_13_message_id" ON "roomupdates" ("message_id")"# },
             sql.Migration { version: 14, name: "unique_roomupdates", up: r#"CREATE UNIQUE INDEX "rain_unique_14" ON "roomupdates" ("room_id")"# },
+            sql.Migration { version: 15, name: "index_messages", up: r#"CREATE INDEX "rain_index_15" ON "messages" ("room_id", "id")"# },
         ]
     }
     [
@@ -37,6 +38,7 @@ priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {
         sql.Migration { version: 12, name: "unique_directs", up: "CREATE UNIQUE INDEX [rain_unique_12] ON [directs] ([room_id])" },
         sql.Migration { version: 13, name: "create_roomupdates", up: "CREATE TABLE [roomupdates] (id INTEGER PRIMARY KEY AUTOINCREMENT, [room_id] INTEGER NOT NULL REFERENCES [rooms](id) ON DELETE RESTRICT, [message_id] INTEGER NOT NULL REFERENCES [messages](id) ON DELETE RESTRICT); CREATE INDEX [rain_13_room_id] ON [roomupdates] ([room_id]); CREATE INDEX [rain_13_message_id] ON [roomupdates] ([message_id])" },
         sql.Migration { version: 14, name: "unique_roomupdates", up: "CREATE UNIQUE INDEX [rain_unique_14] ON [roomupdates] ([room_id])" },
+        sql.Migration { version: 15, name: "index_messages", up: "CREATE INDEX [rain_index_15] ON [messages] ([room_id], [id])" },
     ]
 }
 
@@ -197,13 +199,27 @@ pub fn UserQuery.count(q: UserQuery) -> i64 needs { sql.Db } fails { sql.Error }
     sql"SELECT count(*) FROM \"users\" $clauses".scalar<i64>()?
 }
 
-pub fn UserQuery.all(q: UserQuery) -> Vec<User> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn UserQuery.filter(mut q: UserQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn UserQuery.select(q: UserQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"users\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<User>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"users\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"users\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn UserQuery.all(q: UserQuery) -> Vec<User> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<User>()?
 }
 
 pub fn UserQuery.first(q: UserQuery) -> Option<User> needs { sql.Db } fails { sql.Error } {
@@ -305,13 +321,27 @@ pub fn RoomQuery.count(q: RoomQuery) -> i64 needs { sql.Db } fails { sql.Error }
     sql"SELECT count(*) FROM \"rooms\" $clauses".scalar<i64>()?
 }
 
-pub fn RoomQuery.all(q: RoomQuery) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn RoomQuery.filter(mut q: RoomQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn RoomQuery.select(q: RoomQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"rooms\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Room>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"rooms\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"rooms\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn RoomQuery.all(q: RoomQuery) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<Room>()?
 }
 
 pub fn RoomQuery.first(q: RoomQuery) -> Option<Room> needs { sql.Db } fails { sql.Error } {
@@ -452,13 +482,27 @@ pub fn MembershipQuery.count(q: MembershipQuery) -> i64 needs { sql.Db } fails {
     sql"SELECT count(*) FROM \"memberships\" $clauses".scalar<i64>()?
 }
 
-pub fn MembershipQuery.all(q: MembershipQuery) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn MembershipQuery.filter(mut q: MembershipQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn MembershipQuery.select(q: MembershipQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"memberships\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Membership>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"memberships\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"memberships\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn MembershipQuery.all(q: MembershipQuery) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<Membership>()?
 }
 
 pub fn MembershipQuery.first(q: MembershipQuery) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
@@ -606,13 +650,27 @@ pub fn MessageQuery.count(q: MessageQuery) -> i64 needs { sql.Db } fails { sql.E
     sql"SELECT count(*) FROM \"messages\" $clauses".scalar<i64>()?
 }
 
-pub fn MessageQuery.all(q: MessageQuery) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn MessageQuery.filter(mut q: MessageQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn MessageQuery.select(q: MessageQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"messages\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Message>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"messages\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"messages\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn MessageQuery.all(q: MessageQuery) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<Message>()?
 }
 
 pub fn MessageQuery.first(q: MessageQuery) -> Option<Message> needs { sql.Db } fails { sql.Error } {
@@ -712,13 +770,27 @@ pub fn DirectQuery.count(q: DirectQuery) -> i64 needs { sql.Db } fails { sql.Err
     sql"SELECT count(*) FROM \"directs\" $clauses".scalar<i64>()?
 }
 
-pub fn DirectQuery.all(q: DirectQuery) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn DirectQuery.filter(mut q: DirectQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn DirectQuery.select(q: DirectQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"directs\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Direct>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"directs\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"directs\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn DirectQuery.all(q: DirectQuery) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<Direct>()?
 }
 
 pub fn DirectQuery.first(q: DirectQuery) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
@@ -859,13 +931,27 @@ pub fn RoomUpdateQuery.count(q: RoomUpdateQuery) -> i64 needs { sql.Db } fails {
     sql"SELECT count(*) FROM \"roomupdates\" $clauses".scalar<i64>()?
 }
 
-pub fn RoomUpdateQuery.all(q: RoomUpdateQuery) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+/// Add a parenthesized predicate. Bind all input through the SQL template.
+pub fn RoomUpdateQuery.filter(mut q: RoomUpdateQuery, predicate: sql.Query) {
+    q.terms.push(sql"($predicate)")
+}
+
+/// Compose the filtered page into a larger statement without fetching any rows.
+pub fn RoomUpdateQuery.select(q: RoomUpdateQuery) -> sql.Query {
     let clauses = filters(q.terms)
-    let field = sql.ident(q.order)
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM \"roomupdates\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<RoomUpdate>()?
+    // id is already unique. A redundant tie-breaker can force a full sort.
+    if q.order == "id" {
+        return sql"SELECT * FROM \"roomupdates\" $clauses ORDER BY id $direction LIMIT $size OFFSET $offset"
+    }
+    let field = sql.ident(q.order)
+    sql"SELECT * FROM \"roomupdates\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset"
+}
+
+pub fn RoomUpdateQuery.all(q: RoomUpdateQuery) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    q.select().query_as<RoomUpdate>()?
 }
 
 pub fn RoomUpdateQuery.first(q: RoomUpdateQuery) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {

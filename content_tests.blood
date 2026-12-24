@@ -150,5 +150,17 @@ test "an old search result opens a bounded authorized message window" {
         assert message_list(1,1,.After(12))?[0].id == 112
         assert message_list(1,1,.Latest)?.len() == 100
         assert message_list(1,2,.Latest)?.is_empty()
+        assert as_user(other,.Post,"/directs",r#"{"user_ids":[]}"#).status == 200
+        let _ = save_messages(.None,DraftMessage { room_id:2,creator_id:2,body:"Private",sent_at:44 })?
+        assert message_list(1,1,.Around(131))?.is_empty()
+        assert message_list(1,2,.After(12))?.is_empty()
+        provide { sql.QueryBudget(1) } {
+            let latest = message_list(1,1,.Latest)?
+            assert latest[0].id == 130 && latest[99].id == 31
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        let centered = message_list(1,1,.Around(65))?
+        assert centered.len() == 100
+        for i in 0..centered.len() { assert centered[i].id == 114-i.to_i64() }
     }
 }

@@ -45,7 +45,7 @@ The client submits room_id and body. The server derives the author and timestamp
 
 - POST /rooms with `{"name":"Design","visibility":"closed","user_ids":[2]}`. PUT /rooms/{id} replaces the name, visibility and selected audience. The signed-in creator stays included.
 - POST /directs with `{"user_ids":[2,3]}`. The server adds the current user and deduplicates ids.
-- GET /rooms lists only the current user's conversations. Only members can use /rooms/{id}/memberships, /rooms/{id}/messages and the corresponding numeric WebSocket. POST /messages takes room_id and body. The server sets the author and timestamp.
+- GET /rooms lists only the current user's conversations. Only members can use /rooms/{id}/memberships, /rooms/{id}/messages and the corresponding numeric WebSocket. The membership response includes each current member’s display name alongside id, user_id and room_id. Live refreshes use this roster. The member picker fetches the wider user directory on demand. POST /messages takes room_id and body. The server sets the author and timestamp.
 - Each tab opens one multiplexed socket, for example `/live/me,0,42`. /live/0 announces open directory changes. /live/me sends private invalidations only to the affected account. /live/{room_id} rechecks access before delivering a change. Refetch on reconnect. The latest 100 messages are shown.
 
 See AGENTS.md for verification.
@@ -79,7 +79,7 @@ Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the pu
 
 ## Rendering
 
-After updating, run `rain migrate` for Rain's one-time flash table. GET /chat/{id} renders an authorized conversation with its latest 100 messages. The room list, links, registration, login, logout and message posting work without JavaScript. Creating or editing conversations, live updates and read acknowledgements use JavaScript.
+After updating, run `rain migrate` for Rain's one-time flash table and the message index on (room_id, id). GET /chat/{id} renders an authorized conversation with its latest 100 messages. The history query checks membership before pagination, then joins authors and attachments for that window. Ember appends message views to one escaped HTML buffer. The room list, links, registration, login, logout and message posting work without JavaScript. Creating or editing conversations, live updates and read acknowledgements use JavaScript.
 
 Rain's layout owns the persistent browser controller. Page visits preserve sockets and history while updating the selected conversation. The same message and byline components render the initial HTML and live feed fragments. GET /rooms/{id}/messages and GET /notifications still return JSON by default. Send HX-Request true to request HTML. The TypeScript client exposes api.chat(id) for page data. Native form posts use a hidden _csrf token and a 303 redirect. Server-side flash messages expire after five minutes and are consumed by the next page load or visit.
 

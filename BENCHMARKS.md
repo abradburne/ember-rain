@@ -79,3 +79,23 @@ For PostgreSQL use an isolated local test cluster. Supply PGUSER, PGPORT and PGP
 Each run prints newline-delimited JSON with the binary SHA-256, environment summary and one result per route. A failed request or content check exits nonzero. Set BENCH_BINARY to select another release binary, BENCH_CLIENTS from 1 to 128 and BENCH_SECONDS from 1 to 180 per route.
 
 Measured binary SHA-256 `7bac9f5933be2b95513000f75b36baf65ea57f9ca345771522c9fa9fd2902a12`.
+
+## Reading a long conversation
+
+Use the same client and a release binary for both sides of a comparison. Run from the Ember checkout. The fixture creates a private database, registers a reader, creates a direct room and sends one attachment plus 100 messages over HTTP. History mode then bulk loads another 40,000 messages in that room and 40,000 in someone else's closed room. `recent` places the visible block last. `dormant` puts all 40,000 inaccessible messages after it. These fixtures measure reads only. Bulk seeding skips job, notification, search and live delivery work.
+
+```sh
+BENCH_HISTORY=recent BENCH_CLIENTS=1 BENCH_SECONDS=3 BENCH_ROUTE='GET /rooms/1/messages' node bench/http.mjs
+BENCH_HISTORY=dormant BENCH_CLIENTS=1 BENCH_SECONDS=3 BENCH_ROUTE='GET /rooms/1/messages' node bench/http.mjs
+BENCH_HISTORY=recent BENCH_CLIENTS=8 BENCH_SECONDS=10 node bench/http.mjs
+```
+
+The first two commands time the newest 100 JSON messages. Omit BENCH_ROUTE in history mode to include full HTML, Inertia visits and HTML fragments. Select those individually with `GET /chat/1`, `GET /chat/1 [visit]` and `GET /rooms/1/messages [fragment]`. To compare short histories, omit BENCH_HISTORY and keep the same route. PostgreSQL runs use `--postgres` and analyze the messages table after seeding. History mode requires sqlite3 or psql on PATH, checks the cursor windows before timing and verifies every timed JSON row against the expected order, room and body.
+
+## Reading during a SQLite write
+
+```sh
+BENCH_LOCK_MS=500 node bench/http.mjs
+```
+
+This single-request probe signs in, warms the HTML page and holds an independent SQLite writer reservation for up to the requested duration (1–2000 ms). Look for `before_release: true` and an elapsed time well below the deadline. Repeat the probe to distinguish lock waits from host scheduling delays. A session with no pending flash can render without taking the writer lock. A real flash message, a due session refresh or a trace write can still require it. This probe requires sqlite3 and runs with tracing disabled.

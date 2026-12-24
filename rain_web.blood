@@ -849,17 +849,22 @@ priv fn take_flash(req: http.Request) -> str needs { Cookies, sql.Db, std.sys.Cl
     let key = flash_key(req)
     if key.is_empty() || req.method() != .Get { return "" }
     let now = web_now()
+    // An empty DELETE still needs SQLite's writer lock. A positive probe
+    // never authorizes display: only the reader that deletes the row wins.
+    if sql.Db.dialect() is .Sqlite {
+        if sql"SELECT count(*) FROM rain_flash WHERE token=$key AND expires>$now".scalar<i64>()? == 0 { return "" }
+    }
     if sql"DELETE FROM rain_flash WHERE token=$key AND expires>$now RETURNING message".query_opt<FlashRow>()? is .Some(row) { return row.message.clone() }
     ""
 }
 
-priv fn fragment_response(content: Markup) -> http.Response {
-    private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html.clone())))
+priv fn fragment_response(move content: Markup) -> http.Response {
+    private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html)))
 }
 
-priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, content: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, move content: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
     let visit = (req.header("x-inertia") ?? "") == "true"
-    if !visit && (req.header("hx-request") ?? "") == "true" { return fragment_response(content) }
+    if !visit && (req.header("hx-request") ?? "") == "true" { return fragment_response(move content) }
     let url = std.text.from_utf8_slice(req.path()) ?? return forbidden()
     if !req.query().is_empty() {
         let query = std.text.from_utf8_slice(req.query()) ?? return forbidden()
