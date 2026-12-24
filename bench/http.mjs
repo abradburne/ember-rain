@@ -16,8 +16,12 @@ const clients = Number(process.env.BENCH_CLIENTS || 8)
 const seconds = Number(process.env.BENCH_SECONDS || 3)
 const tracing = process.env.BENCH_TRACE === '1'
 const postgres = process.argv.includes('--postgres')
-assert(Number.isInteger(clients) && clients >= 1 && clients <= 64)
-assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 60)
+assert(Number.isInteger(clients) && clients >= 1 && clients <= 128)
+assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 180)
+const only = process.env.BENCH_ROUTE
+const pages = process.env.BENCH_CHECKPOINT_PAGES
+if (only) assert(['GET /chat/1','GET /rooms/1/messages','GET /attachments/1','POST /messages'].includes(only))
+if (pages) assert(!postgres && /^[1-9][0-9]*$/.test(pages) && Number(pages)<=65536)
 const scratch = mkdtempSync(join(tmpdir(), 'ember-http-'))
 const db = 'ember_bench_' + randomUUID().replaceAll('-', '')
 const agent = new Agent({ keepAlive: true, maxSockets: clients })
@@ -27,6 +31,7 @@ let cookie = '', csrf = ''
 const { PATH, PGUSER, PGPORT, PGPASSWORD } = process.env
 const pg = { PATH, PGUSER, PGPORT, PGPASSWORD, PGHOST: loopback, PGDATABASE: 'postgres' }
 const env = { PATH: process.env.PATH, HOME: scratch, RAIN_TRACE: tracing ? '1' : '0' }
+if (pages) env.RAIN_SQLITE_CHECKPOINT_PAGES = pages
 const run = (...args) => JSON.parse(execFileSync(binary, args, { env, cwd: scratch, encoding: 'utf8' }))
 
 function call(path, body, status = 200, filename = '') {
@@ -57,8 +62,10 @@ function call(path, body, status = 200, filename = '') {
 }
 
 async function measure(route, send, check) {
+  if (only && route !== only) return
   for (let i = 0; i < 12; i++) check(await send())
   const times = []
+  const stalls = []
   let bytes = 0, errors = 0, firstError
   const start = performance.now()
   const until = start + seconds * 1000
@@ -69,7 +76,9 @@ async function measure(route, send, check) {
         const body = await send()
         check(body)
         bytes += body.length
-        times.push(performance.now() - t)
+        const latency = performance.now() - t
+        times.push(latency)
+        if (clients === 1 && latency >= 10 && stalls.length < 16) stalls.push(times.length)
       } catch (err) {
         errors++
         firstError ??= err
@@ -83,7 +92,7 @@ async function measure(route, send, check) {
   const pct = n => times.length ? Number(times[Math.ceil(times.length * n) - 1].toFixed(2)) : null
   console.log(JSON.stringify({ route, completed: times.length, errors,
     rps: Math.round(times.length * 1000 / elapsed), p50_ms: pct(.50), p95_ms: pct(.95),
-    p99_ms: pct(.99), mean_bytes: Math.round(bytes / times.length) }))
+    p99_ms: pct(.99), max_ms: pct(1), first_over_10ms: clients === 1 ? stalls : undefined, mean_bytes: Math.round(bytes / times.length) }))
   if (firstError) throw firstError
 }
 
@@ -119,7 +128,7 @@ try {
   const file = JSON.parse(await call('/rooms/1/attachments', original, 201, 'fixture.txt'))
   for (let i = 0; i < 100; i++) await message()
   console.log(JSON.stringify({ database: postgres ? 'postgres' : 'sqlite', clients, seconds,
-    tracing, cpu: cpus()[0].model, node: process.version, sha256: hash }))
+    tracing, checkpoint_pages: pages ? Number(pages) : undefined, cpu: cpus()[0].model, node: process.version, sha256: hash }))
   await measure('GET /chat/1', () => call('/chat/1'), body => {
     assert(body.includes('<html') && body.includes('Benchmark message'))
   })
