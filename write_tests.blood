@@ -178,3 +178,28 @@ test "a failed flash after a committed form write still redirects with a reusabl
         assert sql"SELECT count(*) FROM rain_jobs WHERE queue='chat'".scalar<i64>()? == 1
     }
 }
+
+test "form media parameters and key boundaries preserve the ordinary unkeyed path" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Writer")?
+        assert as_user(cookie,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        let csrf = csrf_token(cookie_value(cookie,"rain_session"),"")
+        let key = std.text.repeat("x",128)
+        let body = r#"{"room_id":1,"body":"body"}"#
+        let form = "_csrf=$csrf&room_id=1&body=body&_idempotency=$key"
+        let req = http.TestReq.new(.Post,"/messages").header("Cookie",cookie)
+        let first = http.call_req(req.header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8").body_text(form))
+        assert first.status == 303
+        let again = send_keyed(cookie,key,body)
+        assert again.status == 201 && again.header("Idempotency-Replayed") == .Some("true")
+        assert send_keyed(cookie,std.text.repeat("x",129),body).status == 400
+        let ordinary = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("X-CSRF-Token",csrf)
+        for _i in 0..2 {
+            let posted = http.call_req(ordinary.clone().header("Content-Type","application/json; charset=UTF-8").body_text(body))
+            assert posted.status == 201 && posted.header("Idempotency-Replayed").is_none()
+        }
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM messages".scalar<i64>()? == 3
+    }
+}

@@ -343,10 +343,9 @@ priv fn direct(user: Principal, storage: str, ids: Vec<i64>) -> Room needs { sql
 priv fn post_message(tx: sql.Tx, user: Principal, req: http.Request, room: Room, draft: DraftMessage, pending: Option<PendingFile>) -> WriteOutcome<Message>
     needs { Cookies, sql.Db, Trace, std.sys.Clock } fails { sql.Error }
 {
-    let canonical = "${room.id}/${draft.body}"
     lock_room(room.id)?
     if !member(user.id,room.id)? { return .Denied }
-    write_once(tx,user,req,canonical,|| -> WriteResult<Message> {
+    write_once(tx,user,req,|| -> str { "${room.id}/${draft.body}" },|| -> WriteResult<Message> {
         let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
         if pending is .Some(file) {
             Trace.mark(.Attachment)

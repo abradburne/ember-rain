@@ -195,7 +195,7 @@ priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = http.HtmlBuf.with_capacity(20646u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    let html = http.HtmlBuf.with_capacity(21026u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
     append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
     Markup { html:html.finish().into_str() }
 }
@@ -567,7 +567,8 @@ async function paintRooms(retry=true){
   $('#details').hidden=!selectedRoom?.manage
   box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
-  $('#notice').textContent=''
+  if(attempt?.blocked)warn(attempt.blocked)
+  else if(!attempt||box.readOnly)$('#notice').textContent=''
   if(!room&&!feed.children.length){
     const empty=el('div','');empty.id='empty'
     empty.append(el('h2','Start a conversation'),el('p','Use + to create a room or send a direct message.'))
@@ -619,6 +620,7 @@ const sendButton=$('#compose button[type=submit]')
 let attempt=null
 function clearAttempt(){
   if(attempt&&writeField.value===attempt.key)writeField.defaultValue=writeField.value=Rain.newWriteKey()
+  if(attempt)$('#notice').textContent=''
   attempt=null;box.readOnly=false;sendButton.textContent='Send ↑'
 }
 box.oninput=()=>{if(attempt&&!box.readOnly&&box.value.trim()!==attempt.body)clearAttempt()}
@@ -636,6 +638,8 @@ $('#compose').onsubmit=async e=>{
     if(sent!==attempt)return
     box.readOnly=false
     if(err.status>=400&&err.status<500&&err.status!==408&&err.status!==429){
+      if(err.status===401||err.status===403)err.message='Your session or room access changed. Reload and check the conversation before sending.'
+      if(err.status===409)err.message='Check recent messages before composing again. Delivery could not be confirmed.'
       sent.blocked=err
       sendButton.textContent=err.status===409?'Check message':'Review'
       warn(err)
@@ -3340,6 +3344,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-HkZRsWzG9tDynrMUqCavN/KvBRdxbSpLix5oWykDpWo=' 'sha256-Q+SDxaotI64YJIneORVl9RjsmSlgs/C2Ri0RJR76Sak='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-dRKg+WENLDK0Hyr9XTHC+v0Wlt7dqKQeV+oFaULaBZA=' 'sha256-Q+SDxaotI64YJIneORVl9RjsmSlgs/C2Ri0RJR76Sak='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "924c580d2fcbb758d8a57ca161906785e187bb2edd4a7e23edfcb6b1c004e52e"
+priv const VIEW_VERSION: str = "a1a0072d704fd3a3f349b2e8977740927780d74acaf535601fdcd0d0b69c9876"

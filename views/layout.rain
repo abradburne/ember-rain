@@ -356,7 +356,8 @@ async function paintRooms(retry=true){
   $('#details').hidden=!selectedRoom?.manage
   box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
-  $('#notice').textContent=''
+  if(attempt?.blocked)warn(attempt.blocked)
+  else if(!attempt||box.readOnly)$('#notice').textContent=''
   if(!room&&!feed.children.length){
     const empty=el('div','');empty.id='empty'
     empty.append(el('h2','Start a conversation'),el('p','Use + to create a room or send a direct message.'))
@@ -408,6 +409,7 @@ const sendButton=$('#compose button[type=submit]')
 let attempt=null
 function clearAttempt(){
   if(attempt&&writeField.value===attempt.key)writeField.defaultValue=writeField.value=Rain.newWriteKey()
+  if(attempt)$('#notice').textContent=''
   attempt=null;box.readOnly=false;sendButton.textContent='Send ↑'
 }
 box.oninput=()=>{if(attempt&&!box.readOnly&&box.value.trim()!==attempt.body)clearAttempt()}
@@ -425,6 +427,8 @@ $('#compose').onsubmit=async e=>{
     if(sent!==attempt)return
     box.readOnly=false
     if(err.status>=400&&err.status<500&&err.status!==408&&err.status!==429){
+      if(err.status===401||err.status===403)err.message='Your session or room access changed. Reload and check the conversation before sending.'
+      if(err.status===409)err.message='Check recent messages before composing again. Delivery could not be confirmed.'
       sent.blocked=err
       sendButton.textContent=err.status===409?'Check message':'Review'
       warn(err)

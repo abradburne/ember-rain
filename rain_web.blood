@@ -842,7 +842,12 @@ priv const BROWSER: str = r####"<script>
 "####
 
 priv fn form_request(req: http.Request) -> bool {
-    (req.header("content-type") ?? "").split(";")[0].trim() == "application/x-www-form-urlencoded"
+    let mime = "application/x-www-form-urlencoded"
+    let span = http.header_in(req.rx.view_of(),req.head().headers,"content-type") ?? return false
+    if span.len.to_u64() < mime.len() { return false }
+    let start = span.off.to_u64()
+    let value = http.text(req.rx.view_of(),start,start+span.len.to_u64()) ?? return false
+    value == mime || value.split(";")[0].trim() == mime
 }
 
 /// Positive keyset cursor. Scope both the anchor and result rows to the authorized collection.
@@ -891,9 +896,11 @@ pub fn write_field() -> Markup needs { std.sys.Random } fails { sql.Error } {
 
 priv fn write_key(req: http.Request) -> Option<str> {
     let key: Option<str> = .None
-    if (try http.header_in(req.rx.view_of(),req.head().headers,"idempotency-key")).is_ok() {
-        let .Some(header) = req.header("idempotency-key") else { return .None }
-        key = .Some(header.clone())
+    if (try http.header_in(req.rx.view_of(),req.head().headers,"idempotency-key")) is .Ok(span) {
+        if span.len < 16 || span.len > 128 { return .None }
+        let start = span.off.to_u64()
+        let header = http.text(req.rx.view_of(),start,start+span.len.to_u64()) ?? return .None
+        key = .Some(move header)
     }
     if form_request(req) {
         for pair in form_fields(req) {
@@ -902,13 +909,13 @@ priv fn write_key(req: http.Request) -> Option<str> {
             key = .Some(pair.1.clone())
         }
     }
-    let .Some(raw) = key else { return .Some("") }
+    let .Some(raw) = move key else { return .Some("") }
     if raw.len() < 16 || raw.len() > 128 || write_operation(req).is_none() { return .None }
     for i in 0..raw.len() {
         let b = raw.byte(i)
         if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return .None }
     }
-    .Some(raw.clone())
+    .Some(move raw)
 }
 
 @derive(Copy)
@@ -920,13 +927,15 @@ pub enum WriteOutcome<T> { Created(T), Replayed(T), Conflict, Unavailable, Denie
 priv struct WriteReceipt { signature: str, result_id: i64 }
 
 /// Call inside sql.tx_write with sql.InTx after locking and authorizing the
-/// resource. The canonical input must bind every effect, including path IDs.
+/// resource. The canonical callback runs only for a keyed write. Bind every
+/// effect to the normalized input, including path IDs.
 /// The callback must keep all effects in this transaction and return a stable,
 /// positive result id. The replay callback must reauthorize and reload that
 /// id. Returning None prevents a deleted or changed result from being resent.
 @inline
 pub fn write_once<T>(
-    tx: sql.Tx, actor: Principal, req: http.Request, canonical: str,
+    tx: sql.Tx, actor: Principal, req: http.Request,
+    canonical: || -> str from { canonical },
     create: || -> WriteResult<T> from { create } fails E,
     reload: |i64| -> Option<T> from { reload } fails E,
 ) -> WriteOutcome<T> needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error, E } {
@@ -948,7 +957,8 @@ pub fn write_once<T>(
         }
         if grant.is_none() { return .Denied }
         token = fingerprint("rain/write/key/$account/$operation/$raw")
-        let signature = fingerprint("rain/write/input/$account/$operation/$raw/$canonical")
+        let input = canonical()
+        let signature = fingerprint("rain/write/input/$account/$operation/$raw/$input")
         let expires = now+86400
         // A losing UPSERT waits for the winner and locks its receipt until
         // our transaction ends. A rollback leaves no claim to strand a retry.

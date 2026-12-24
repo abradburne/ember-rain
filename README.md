@@ -82,7 +82,7 @@ Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the pu
 
 ## Retry a message after a lost response
 
-The composer keeps the same key in memory for an uncertain send. Choose Retry without editing the draft or changing rooms. A successful send clears the draft before the feed refreshes. Editing the message, switching rooms or reloading the page can start a new intent. Check the conversation first. Native forms carry a hidden `_idempotency` field.
+Choose **Retry** without editing the draft or changing rooms. After a reload, first check the conversation. A deliberate second message gets a new key. This applies to text messages, including native forms. Attachments use the separate upload protocol.
 
 ```ts
 import { api, newWriteKey } from './rain_client'
@@ -93,13 +93,11 @@ const send = () => api.create_messages(draft, key)
 await send()
 ```
 
-Call the same `send()` again on a lost response only under the same account and within 24 hours. Keep the same in-memory `WriteKey` from the generated TypeScript client. It pins the CSRF token on first send. A session switch blocks the retry, and a serialized handle cannot be reused. The composer uses `Rain.submit` with the form's own CSRF token and write key. Each new message gets its own key. JSON clients can send one `Idempotency-Key` header with 16–128 ASCII letters, digits, underscores or hyphens. A replay returns the original message with 201 and `Idempotency-Replayed: true`. Native forms redirect with 303. The server rechecks session, CSRF and membership. A changed room or trimmed body under the same account and key, or an unavailable original result, returns 409. Never automatically retry a conflict under a fresh key.
+Repeat `send()` only for uncertain delivery within 24 hours. Keep the same in-memory `WriteKey`. Its first use pins CSRF. Session changes block retries, and the server rechecks membership. A replay returns the original message with 201 and `Idempotency-Replayed: true`. Native forms redirect with 303. On 409 review the original room, trimmed body and result visibility. Never rotate the key automatically on conflict.
 
-Run `rain context route create_messages` and see [Rain write receipts](https://github.com/abradburne/rain/blob/main/WRITES.md). The key is optional and applies only to text messages. Use the existing upload protocol for attachments. Housekeeping removes expired receipts in batches of 1,000 on the maintenance queue. Run `rain jobs health maintenance` to check worker coverage. Monitor `write_cleanup_lag_seconds` in `rain doctor`.
+For the raw HTTP contract, see [Rain write receipts](https://github.com/abradburne/rain/blob/main/WRITES.md). Check `rain context route create_messages`, `write.state` in `rain explain ID` and `write_cleanup_lag_seconds` in `rain doctor`. Housekeeping removes expired receipts in batches of 1,000. Monitor `rain jobs health maintenance`.
 
-Use the request ID to inspect `write.state` with `rain explain ID`. For a lost response recovery, `rain replay ID` seeds one synthetic message, then retries against its receipt in memory. For an input conflict, Ember supplies two different valid payloads. Export the case with `rain replay ID --test retry_tests.blood`. The original key and draft remain private.
-
-For a two-listener race test, build with `rain build` and run `node bench/write-retries.mjs` under Node 24 with TypeScript stripping enabled. It checks that a retry cannot cross a session change or restore access revoked while waiting for a lock. Add `--cookie` to use encrypted sessions. Add `--postgres` with PGUSER, PGPASSWORD and PGPORT configured for a disposable local PostgreSQL cluster whose test role can create databases. Each run uses a fresh database and removes it on exit. Set BENCH_CLIENTS from 2 to 128 to change the default of 32.
+Run `rain replay ID --test retry_tests.blood` for a synthetic duplicate or conflict. For a two-listener race test use `rain build` and `node bench/write-retries.mjs` with Node 24. Set BENCH_CLIENTS from 2 to 128. Add `--cookie` for encrypted sessions or `--postgres` with PGUSER, PGPASSWORD and PGPORT for a disposable local cluster. Its test role must be able to create databases.
 
 ## Rendering
 
