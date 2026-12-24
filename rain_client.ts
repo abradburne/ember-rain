@@ -49,6 +49,7 @@ export const paths = {
   readThrough: (id: number) => '/rooms/' + identifier(id, 1) + '/read',
   setInvolvement: (id: number) => '/rooms/' + identifier(id, 1) + '/involvement',
   csrf: () => '/auth/csrf',
+  chat: (id: number) => '/chat/' + identifier(id, 1) + '',
 } as const
 
 export const api = {
@@ -69,4 +70,5 @@ export const api = {
   readThrough: (id: number, body: { "message_id": number }) => send<{ "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" }>('PUT', paths.readThrough(id), body),
   setInvolvement: (id: number, body: { "preference": "mentions" | "everything" | "nothing" }) => send<{ "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" }>('PUT', paths.setInvolvement(id), body),
   csrf: () => send<{ "token": string }>('GET', paths.csrf()),
+  chat: (id: number) => send<{ "component": string; "props": { "room_id": number; "account_id": number }; "url": string; "version": string; "title": string; "html": string; "flash": string }>('GET', paths.chat(id)),
 } as const

@@ -145,3 +145,56 @@ test "typed routes reject invalid IDs and validation collects field errors" {
         assert list_rooms()?.is_empty()
     }
 }
+
+test "room HTML, fragments and visits enforce the same audience and escape messages" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        let room = r#"{"name":"<Private>","visibility":"closed"}"#
+        assert as_user(ada,.Post,"/rooms",room).status == 201
+        let message = r#"{"room_id":1,"body":"<img src=x>"}"#
+        assert as_user(ada,.Post,"/messages",message).status == 201
+        assert as_user(max,.Get,"/chat/1").status == 403
+        for header in ["HX-Request","X-Inertia"] {
+            let denied = http.TestReq.new(.Get,"/chat/1").header("Cookie",max).header(header,"true")
+            assert http.call_req(denied).status == 403
+        }
+        let page = as_user(ada,.Get,"/chat/1").body_text()?
+        assert page.contains("&lt;Private&gt;")
+        assert page.contains("&lt;img src=x&gt;")
+        assert !page.contains("<img src=x>")
+        let visit = http.call_req(http.TestReq.new(.Get,"/chat/1").header("Cookie",ada).header("X-Inertia","true"))
+        let data = visit.body_text()?
+        assert data.contains(r#""component":"Chat""#)
+        assert data.contains(r#""room_id":1"#)
+        assert !data.contains("<!doctype")
+        let part = http.call_req(http.TestReq.new(.Get,"/rooms/1/messages").header("Cookie",ada).header("HX-Request","true"))
+        assert part.body_text()?.contains("<article>")
+        assert !part.body_text()?.contains("<main>")
+        assert as_user(ada,.Get,"/rooms/1/messages").body_text()?.starts_with("[")
+    }
+}
+
+test "native message posts enforce membership, use session identity and flash once" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        assert as_user(ada,.Post,"/rooms",r#"{"name":"Test","visibility":"closed"}"#).status == 201
+        for cookie in [max.clone(),ada.clone()] {
+            let token = csrf_token(cookie_value(cookie,"rain_session"),"")
+            let form = http.TestReq.new(.Post,"/messages").header("Content-Type","application/x-www-form-urlencoded").header("Cookie",cookie)
+            let result = http.call_req(form.body_text("_csrf=$token&room_id=1&creator_id=2&body=Hello+%26+goodbye"))
+            if cookie == ada { assert result.status == 303 }
+            else { assert result.status == 403 }
+        }
+        let posts = messages_by_room_id(1)?
+        assert posts.len() == 1 && posts[0].creator_id == 1
+        assert posts[0].body == "Hello & goodbye"
+        assert as_user(ada,.Get,"/chat/1").body_text()?.contains("Message sent")
+        assert !as_user(ada,.Get,"/chat/1").body_text()?.contains("Message sent")
+    }
+}

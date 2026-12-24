@@ -30,10 +30,10 @@ priv fn inbox(user: Principal, req: http.Request) -> http.Response needs { sql.D
         if item.activity.alerts > 0 { items.push(item.clone()) }
     }
     if wants_fragment(req) {
-        let html = "<ul id=\"notifications\">"
-        for item in items { html.push(view_alert(item.name,std.text.show(item.activity.alerts))) }
-        html.push("</ul>")
-        return private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(html)))
+        let html = Markup { html: "<ul id=\"notifications\">" }
+        for item in items { html.append(view_alert(std.text.show(item.id),item.name,std.text.show(item.activity.alerts))) }
+        html.html.push("</ul>")
+        return fragment_response(html)
     }
     private_variant(http.Response.json(200,items))
 }
@@ -57,16 +57,66 @@ priv fn change_activity(user: Principal, req: http.Request, id: i64, read: bool)
 }
 
 priv fn web_before(req: http.Request) -> Option<http.Response> {
+    if form_request(req) && (req.route_id() == 900001 || req.route_id() == 900002 || req.route_id() == 900003 || typed_route(req) == .Some(.Op_create_messages)) { return .None }
     if !req.body_bytes().is_empty() && (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" {
         return .Some(http.Response.error_json(415,"content_type","Send JSON"))
     }
     .None
 }
-priv fn web_after(_req: http.Request, move response: http.Response) -> http.Response { response.with_header("Referrer-Policy","no-referrer") }
+priv fn web_after(req: http.Request, move response: http.Response) -> http.Response {
+    let page = req.route_id() == 0 || (req.route_pattern() ?? "") == "/chat/{id}"
+    response.with_header("Referrer-Policy",if page { "same-origin" } else { "no-referrer" })
+}
 
-priv fn web_page(actor: Option<Principal>) -> str {
-    if actor is .Some(user) { return view_chat(user.name) }
-    view_signin()
+@derive(std.Json, Copy)
+priv struct ChatProps { room_id: i64, account_id: i64 }
+
+@derive(sql.Row)
+priv struct Entry { id: i64, name: str, body: str, sent_at: i64 }
+
+priv fn timeline(id: i64, unread: i64) -> Markup needs { sql.Db } fails { sql.Error } {
+    let posts = sql"SELECT * FROM (SELECT m.id,u.name,m.body,m.sent_at FROM messages m JOIN users u ON u.id=m.creator_id WHERE m.room_id=$id ORDER BY m.id DESC LIMIT 100) ORDER BY id".query_as<Entry>()?
+    let feed = Markup {}
+    if posts.is_empty() {
+        if id == 0 { return view_empty("Start a conversation","Use + to create a room or send a direct message.") }
+        return view_empty("Start the conversation","Send the first message here.")
+    }
+    for post in posts {
+        if post.id == unread { feed.append(view_divider()) }
+        feed.append(view_message(std.text.show(post.id),view_byline(post.name,std.text.show(post.sent_at)),post.body))
+    }
+    feed
+}
+
+priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rooms = directory(user)?
+    let selected = requested
+    let title = "Welcome to Ember"
+    let unread = 0i64
+    let channels = Markup {}
+    let directs = Markup {}
+    let found = false
+    for room in rooms {
+        if selected == 0 { selected = room.id }
+        if selected == room.id {
+            title = room.name.clone()
+            unread = room.activity.first_id
+            found = true
+        }
+        let link = Markup { html: "<a data-rain-visit href=\"/chat/${room.id}\">" }
+        link.html.push(view_escape(room.name))
+        link.html.push("</a>")
+        if room.visibility == "direct" { directs.append(link) } else { channels.append(link) }
+    }
+    if selected != 0 && !found { return forbidden() }
+    let composer = view_compose(csrf,hidden_field("room_id",std.text.show(selected)))
+    let content = view_chat(channels,directs,user.name,view_logout(csrf),title,timeline(selected,unread)?,composer)
+    render_page(req,"Chat",title,ChatProps { room_id: selected, account_id: user.id },content)?
+}
+
+priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if actor is .Some(user) { return chat_page(req,user,0,csrf)? }
+    render_page(req,"SignIn","Sign in · Ember",false,view_signin(csrf))?
 }
 
 priv fn web_registered(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
@@ -100,6 +150,7 @@ priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db }
     let .Some(route) = typed_route(req) else { return false }
     match route {
         .Op_listNotifications | .Op_list_rooms | .Op_list_users | .Op_create_rooms | .Op_openDirect | .Op_create_messages => true,
+        .Op_chat(id) => member(user.id,id)?,
         .Op_room_memberships(id) => member(user.id,id)?,
         .Op_room_messages(id) => member(user.id,id)?,
         .Op_readThrough(id) => member(user.id,id)?,
@@ -217,7 +268,14 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
     if route == .Op_list_rooms { return http.Response.json(200,directory(user)?) }
     if route == .Op_list_users { return http.Response.json(200,sql"SELECT * FROM users ORDER BY name".query_as<User>()?) }
     if route is .Op_room_memberships(id) { return http.Response.json(200,roster(id)?) }
-    if route is .Op_room_messages(id) { return http.Response.json(200,messages_by_room_id(id)?) }
+    if route is .Op_chat(id) { return chat_page(req,user,id,csrf_field(req,""))? }
+    if route is .Op_room_messages(id) {
+        if wants_fragment(req) {
+            let a = activity(user.id,id,"mentions")?
+            return fragment_response(timeline(id,a.first_id)?)
+        }
+        return private_variant(http.Response.json(200,messages_by_room_id(id)?))
+    }
     if route is .Op_readThrough(id) { return change_activity(user,req,id,true)? }
     if route is .Op_setInvolvement(id) { return change_activity(user,req,id,false)? }
     let edit = match route { .Op_reviseRoom(id) => id, _ => 0i64 }
@@ -253,7 +311,11 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         return http.Response.json(200,summary(user,room)?)
     }
     if route == .Op_create_messages {
-        let input = std.json.decode_bytes<NewMessage>(req.body_bytes()) ?? return invalid_input()
+        let input = if form_request(req) {
+            let pairs = form_fields(req)
+            let room_id = std.num.parse_i64(http.Form.get_cloned(pairs,"room_id") ?? "") ?? return invalid_input()
+            NewMessage { room_id, body: http.Form.get_cloned(pairs,"body") ?? "" }
+        } else { std.json.decode_bytes<NewMessage>(req.body_bytes()) ?? return invalid_input() }
         if !member(user.id,input.room_id)? { return forbidden() }
         let body = input.body.trim()
         let fields = Validation {}
@@ -274,6 +336,10 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         })?
         for m in members { if m.user_id != user.id { Live.notify(m.user_id) } }
         Live.publish(input.room_id)
+        if form_request(req) {
+            set_flash(flash_key(req),"Message sent")?
+            return http.Response.empty(303).with_header("Location","/chat/${room.id}")
+        }
         return http.Response.json(201,post)
     }
     forbidden()

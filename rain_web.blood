@@ -57,6 +57,7 @@ priv struct CredentialRow {
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
     sql.exec_script("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
+    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     activity_schema()?
 }
 
@@ -110,7 +111,7 @@ priv fn wants_fragment(req: http.Request) -> bool {
 }
 
 priv fn private_variant(move response: http.Response) -> http.Response {
-    response.with_header("Vary","Accept, HX-Request, Cookie")
+    response.with_header("Vary","Accept, HX-Request, X-Inertia, X-Inertia-Version, Cookie")
 }
 
 test "activity isolates topics, ignores self, retries and late events, and keeps newer alerts" {
@@ -246,18 +247,208 @@ priv fn csrf_token(raw: str, seed: str) -> str {
     ""
 }
 
-priv fn csrf_reply(raw: str) -> http.Response needs { std.sys.Random } fails { sql.Error } {
-    let seed = if raw.is_empty() { nonce()? } else { "" }
+priv fn csrf_reply(req: http.Request, raw: str) -> http.Response needs { std.sys.Random } fails { sql.Error } {
+    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+    if raw.is_empty() && seed.len() != 64 { seed = nonce()? }
     let response = http.Response.json(200,CsrfToken { token: csrf_token(raw,seed) })
     if !raw.is_empty() { return response }
     response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800")
+}
+
+priv const BROWSER: str = r####"<script>
+(() => {
+  let navigation=0, timer
+  const flash=document.getElementById('rain-flash')
+  function announce(message) {
+    clearTimeout(timer)
+    flash.textContent=message||''
+    if(message)timer=setTimeout(()=>flash.textContent='',4000)
+  }
+  announce(flash.textContent)
+  const local=path=>{
+    const url=new URL(path,location.href)
+    if(url.origin!==location.origin)throw Error('Expected a same-origin URL')
+    return url
+  }
+  async function request(path,options={}) {
+    const res=await fetch(local(path),{...options,mode:'same-origin',credentials:'same-origin',cache:'no-store'})
+    if(!res.ok){
+      const data=await res.json().catch(()=>({}))
+      throw Object.assign(Error(data.message||'Request failed'),{status:res.status,errors:data.errors||[]})
+    }
+    return res
+  }
+  async function submit(form,button) {
+    const action=local(button?.getAttribute('formaction')||form.action)
+    const data=Object.fromEntries(new FormData(form,button||undefined))
+    delete data._csrf
+    const token=await (await request('/auth/csrf')).json()
+    const res=await request(action,{method:form.dataset.method||'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':token.token,'X-Rain-Form':'true'},body:JSON.stringify(data)})
+    return res.status===204?null:res.json()
+  }
+  document.addEventListener('submit',async event=>{
+    const form=event.target
+    if(!form.matches('form[data-rain-form]')||event.defaultPrevented)return
+    event.preventDefault()
+    if(form.hasAttribute('aria-busy'))return
+    form.setAttribute('aria-busy','true')
+    const error=form.querySelector('[role=alert]')
+    if(error)error.textContent=''
+    form.querySelectorAll('[aria-invalid]').forEach(el=>el.removeAttribute('aria-invalid'))
+    try{
+      const data=await submit(form,event.submitter)
+      if(form.dispatchEvent(new CustomEvent('rain:success',{bubbles:true,cancelable:true,detail:data}))){
+        if(form.dataset.redirect)location.replace(local(form.dataset.redirect))
+        else if(form.dataset.visit)await visit(form.dataset.visit)
+      }
+    }catch(e){
+      for(const problem of e.errors||[]) form.elements.namedItem(problem.field)?.setAttribute?.('aria-invalid','true')
+      if(error)error.textContent=e.message
+      else announce(e.message)
+      form.dispatchEvent(new CustomEvent('rain:error',{bubbles:true,detail:e}))
+    }finally{form.removeAttribute('aria-busy')}
+  })
+  const updates=new WeakMap()
+  async function fragment(path,target,mode='replace',current=()=>true) {
+    const node=typeof target==='string'?document.querySelector(target):target
+    if(!node||!['replace','append','prepend'].includes(mode))throw Error('Invalid fragment target or mode')
+    const ticket={}
+    updates.set(node,ticket)
+    const res=await request(path,{headers:{'HX-Request':'true',Accept:'text/html'}})
+    if(!res.headers.get('Content-Type')?.startsWith('text/html')||res.redirected)throw Error('Expected a fragment')
+    const html=await res.text()
+    if(updates.get(node)!==ticket||!node.isConnected||!current())return false
+    const t=document.createElement('template')
+    t.innerHTML=html
+    if(mode==='replace')node.replaceChildren(t.content)
+    else node[mode](t.content)
+    node.dispatchEvent(new CustomEvent('rain:fragment',{bubbles:true}))
+    return true
+  }
+  async function visit(path,historyMode='push'){
+    const url=local(path),ticket=++navigation
+    let res
+    try{res=await request(url,{headers:{'X-Inertia':'true','X-Inertia-Version':document.getElementById('rain-version').textContent,Accept:'application/json'}})}
+    catch(e){
+      if(ticket!==navigation)return
+      if(e.status===409){location.assign(url);return}
+      throw e
+    }
+    if(ticket!==navigation)return
+    if(res.headers.get('X-Inertia')!=='true'){location.assign(url);return}
+    const page=await res.json()
+    if(ticket!==navigation)return
+    if(page.version!==document.getElementById('rain-version').textContent){location.assign(url);return}
+    if(historyMode==='push'&&url.href!==location.href)history.pushState(null,'',url)
+    if(historyMode==='replace')history.replaceState(null,'',url)
+    const {html,...metadata}=page
+    window.Rain.page=metadata
+    document.title=page.title
+    announce(page.flash)
+    const before=new CustomEvent('rain:render',{detail:page,cancelable:true})
+    if(document.dispatchEvent(before))document.getElementById('rain-page').innerHTML=page.html
+    document.dispatchEvent(new CustomEvent('rain:page',{detail:page}))
+    return page
+  }
+  function failure(e){if(e.status===401)location.replace('/');else announce(e.message)}
+  document.addEventListener('click',event=>{
+    const a=event.target.closest('a[data-rain-visit],a[data-rain-target]')
+    if(!a||event.defaultPrevented||event.button||event.altKey||event.metaKey||event.shiftKey||event.ctrlKey||a.target||a.hasAttribute('download')||a.origin!==location.origin)return
+    event.preventDefault()
+    const task=a.dataset.rainTarget?fragment(a.href,a.dataset.rainTarget,a.dataset.mode):visit(a.href)
+    task.catch(failure)
+  })
+  addEventListener('popstate',()=>visit(location.href,'none').catch(()=>location.reload()))
+  const initial=document.getElementById('rain-initial')
+  window.Rain={page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
+  initial.remove()
+  document.dispatchEvent(new Event('rain:ready'))
+})()
+</script>
+"####
+
+priv fn form_request(req: http.Request) -> bool {
+    (req.header("content-type") ?? "").split(";")[0].trim() == "application/x-www-form-urlencoded"
+}
+
+priv fn form_fields(req: http.Request) -> Vec<(str,str)> {
+    if !form_request(req) { return [] }
+    let text = std.text.from_utf8_slice(req.body_bytes()) ?? return []
+    http.Form.parse(text)
+}
+
+priv fn hidden_field(name: str, value: str) -> Markup {
+    Markup { html: "<input type=\"hidden\" name=\"${view_escape(name)}\" value=\"${view_escape(value)}\">" }
+}
+
+priv fn csrf_field(req: http.Request, seed: str) -> Markup {
+    hidden_field("_csrf",csrf_token(session_key(req),seed))
+}
+
+priv fn flash_key(req: http.Request) -> str {
+    let token = session_key(req)
+    if !token.is_empty() { return fingerprint("session/$token") }
+    let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+    if seed.len() == 64 { return fingerprint("guest/$seed") }
+    ""
+}
+
+priv fn set_flash(key: str, message: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if key.is_empty() || message.len() > 1024 { fail sql.Error.Usage }
+    let now = web_now()
+    let expires = now + 300
+    let _ = sql"DELETE FROM rain_flash WHERE expires<=$now".exec()?
+    let _ = sql"INSERT INTO rain_flash(token,message,expires) VALUES($key,$message,$expires) ON CONFLICT(token) DO UPDATE SET message=excluded.message,expires=excluded.expires".exec()?
+}
+
+@derive(sql.Row)
+priv struct FlashRow { message: str }
+
+priv fn take_flash(req: http.Request) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = flash_key(req)
+    if key.is_empty() || req.method() != .Get { return "" }
+    let now = web_now()
+    if sql"DELETE FROM rain_flash WHERE token=$key AND expires>$now RETURNING message".query_opt<FlashRow>()? is .Some(row) { return row.message.clone() }
+    ""
+}
+
+priv fn fragment_response(content: Markup) -> http.Response {
+    private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(content.html.clone())))
+}
+
+priv fn render_page<T: std.Json>(req: http.Request, component: str, title: str, props: T, content: Markup) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let visit = (req.header("x-inertia") ?? "") == "true"
+    if !visit && (req.header("hx-request") ?? "") == "true" { return fragment_response(content) }
+    let url = std.text.from_utf8_slice(req.path()) ?? return forbidden()
+    if !req.query().is_empty() {
+        let query = std.text.from_utf8_slice(req.query()) ?? return forbidden()
+        url.push("?$query")
+    }
+    let requested = req.header("x-inertia-version") ?? ""
+    if visit && !requested.is_empty() && requested != VIEW_VERSION {
+        return private_variant(http.Response.empty(409).with_header("X-Inertia-Location",url))
+    }
+    let flash = take_flash(req)?
+    let metadata = "{\"component\":${std.json.encode(component)},\"props\":${std.json.encode(props)},\"url\":${std.json.encode(url)},\"version\":${std.json.encode(VIEW_VERSION)},\"title\":${std.json.encode(title)},\"flash\":${std.json.encode(flash)}"
+    if visit || (req.header("accept") ?? "") == "application/json" {
+        let json = "$metadata,\"html\":${std.json.encode(content.html)}}"
+        let response = http.Response.text(200,json).with_content_type("application/json")
+        if visit { return private_variant(response.with_header("X-Inertia","true")) }
+        return private_variant(move response)
+    }
+    let assets = Markup { html: "<span hidden id=\"rain-version\">$VIEW_VERSION</span>" }
+    assets.html.push("<span hidden id=\"rain-initial\">${view_escape(metadata)}}</span>")
+    assets.html.push(BROWSER)
+    let page = view_layout(title,flash,content,assets)
+    private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(page.html)))
 }
 
 priv fn csrf_valid(req: http.Request, raw: str) -> bool {
     if req.method() == .Get || req.method() == .Head { return true }
     let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
     let expected = csrf_token(raw,seed)
-    !expected.is_empty() && std.crypto.ct_eq(expected,req.header("x-csrf-token") ?? "")
+    let sent = if form_request(req) { http.Form.get_cloned(form_fields(req),"_csrf") ?? "" } else { req.header("x-csrf-token") ?? "" }
+    !expected.is_empty() && std.crypto.ct_eq(expected,sent)
 }
 
 @derive(std.Json)
@@ -290,9 +481,12 @@ priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails 
 }
 
 priv fn authenticate(req: http.Request, register: bool) -> http.Response
-    needs { Sessions, Live, sql.Db, std.sys.Random } fails { sql.Error }
+    needs { Sessions, Live, sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
-    let c = std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return http.Response.error_json(400,"credentials","Expected name and password")
+    let c = if form_request(req) {
+        let pairs = form_fields(req)
+        Credentials { name: http.Form.get_cloned(pairs,"name") ?? "", password: http.Form.get_cloned(pairs,"password") ?? "" }
+    } else { std.json.decode_bytes<Credentials>(req.body_bytes()) ?? return http.Response.error_json(400,"credentials","Expected name and password") }
     let name = c.name.trim()
     let fields = Validation {}
     fields.length("name",name,1,48)
@@ -317,7 +511,11 @@ priv fn authenticate(req: http.Request, register: bool) -> http.Response
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
     let raw = Sessions.issue(id)?
-    http.Response.json(200, Principal { id, name }).with_header("Set-Cookie","rain_session=$raw; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800")
+    if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
+        set_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })?
+    }
+    let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name }) }
+    response.with_header("Set-Cookie","rain_session=$raw; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800")
 }
 
 pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","Access denied") }
@@ -329,7 +527,7 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     if !csrf_valid(req,token) { return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
     if web_before(req) is .Some(early) { return early }
     let route = req.route_id()
-    if route == 900006 { return csrf_reply(token)? }
+    if route == 900006 { return csrf_reply(req,token)? }
     if route == 900001 || route == 900002 {
         if !Live.admit() { return http.Response.error_json(429,"rate_limit","Try again next minute") }
         return authenticate(req, route == 900001)?
@@ -337,10 +535,17 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     if route == 900003 {
         Sessions.revoke(token)?
         Live.revoke(token)
-        return http.Response.empty(204).with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
+        return response.with_header("Set-Cookie","rain_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
     }
     let actor = Sessions.resolve(token)?
-    if route == 0 { return http.Response.html(200, http.SafeHtml.raw_trusted(web_page(actor))) }
+    if route == 0 {
+        let seed = cookie_value(req.header("cookie") ?? "","rain_csrf")
+        if token.is_empty() && seed.len() != 64 { seed = nonce()? }
+        let response = web_page(req,actor,csrf_field(req,seed))?
+        if token.is_empty() { return response.with_header("Set-Cookie","rain_csrf=$seed; Path=/; HttpOnly; SameSite=Strict; Max-Age=1800") }
+        return response
+    }
     let .Some(user) = actor else { return unauthorized() }
     if route == 900004 { return http.Response.json(200,user) }
     if route == 1 { return http.Response.text(200, web_contract()).with_content_type("application/json") }
@@ -354,6 +559,11 @@ priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions
         sql.Error.ForeignKeyViolation => http.Response.error_json(409,"reference","Missing parent or dependent records"),
         sql.Error.Constraint => http.Response.error_json(409,"constraint","Conflicting record"),
         err => database_error(err),
+    }
+    if form_request(req) && response.status >= 400 && response.status < 500 && (req.route_id() == 900001 || req.route_id() == 900002) && response.status != 403 {
+        let message = match response.status { 409 => "Name already in use", 422 => "Check your name and password length", 429 => "Try again in a minute", _ => "Incorrect name or password" }
+        set_flash(flash_key(req),message) ?? return response
+        return web_after(req,http.Response.empty(303).with_header("Location","/"))
     }
     web_after(req,move response)
 }
@@ -666,5 +876,42 @@ test "unsafe requests require the current session CSRF token" {
         assert http.call_req(http.TestReq.new(.Post,"/auth/logout").header("Cookie",a).header("X-CSRF-Token",wrong)).status == 403
         assert as_user(a,.Get,"/auth/me").status == 200
         assert as_user(a,.Post,"/auth/logout").status == 204
+    }
+}
+
+test "flash is scoped to one session and consumed only by full page or visit" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let a = test_session("First")?
+        let b = test_session("Second")?
+        let raw = cookie_value(a,"rain_session")
+        set_flash(fingerprint("session/$raw"),"<private>")?
+        assert !as_user(b,.Get,"/").body_text()?.contains("&lt;private&gt;")
+        let part = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",a).header("HX-Request","true"))
+        assert !part.body_text()?.contains("<!doctype")
+        let stale = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",a).header("X-Inertia","true").header("X-Inertia-Version","old"))
+        assert stale.status == 409
+        let html = as_user(a,.Get,"/").body_text()?
+        assert html.contains("&lt;private&gt;")
+        assert !as_user(a,.Get,"/").body_text()?.contains("&lt;private&gt;")
+        let page = http.call_req(http.TestReq.new(.Get,"/").header("Cookie",a).header("X-Inertia","true"))
+        assert page.has_header("X-Inertia")
+        assert page.body_text()?.contains(VIEW_VERSION)
+    }
+}
+
+test "native forms require CSRF and redirect after logout" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Form")?
+        let raw = cookie_value(cookie,"rain_session")
+        let token = csrf_token(raw,"")
+        let invalid = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded").body_text("_csrf=wrong")
+        assert http.call_req(invalid).status == 403
+        let valid = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded").body_text("_csrf=$token")
+        assert http.call_req(valid).status == 303
+        assert as_user(cookie,.Get,"/auth/me").status == 401
     }
 }

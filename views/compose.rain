@@ -1,0 +1,1 @@
+<form id="compose" action="/messages" method="post">{+csrf}{+room}<textarea name="body" rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button>Send ↑</button></form>

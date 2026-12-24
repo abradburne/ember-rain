@@ -115,93 +115,8 @@
                   "password"
                 ]
               }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "integer"
-                    },
-                    "name": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "name"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Sign in required or invalid credentials"
-          },
-          "403": {
-            "description": "Origin, CSRF or authorization denied"
-          },
-          "422": {
-            "description": "Invalid fields",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "message": {
-                      "type": "string"
-                    },
-                    "errors": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "field": {
-                            "type": "string"
-                          },
-                          "code": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "field",
-                          "code"
-                        ]
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "parameters": [
-          {
-            "name": "X-CSRF-Token",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string"
             },
-            "description": "Token from GET /auth/csrf with the same cookies"
-          }
-        ]
-      }
-    },
-    "/auth/login": {
-      "post": {
-        "operationId": "login",
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
+            "application/x-www-form-urlencoded": {
               "schema": {
                 "type": "object",
                 "properties": {
@@ -210,11 +125,15 @@
                   },
                   "password": {
                     "type": "string"
+                  },
+                  "_csrf": {
+                    "type": "string"
                   }
                 },
                 "required": [
                   "name",
-                  "password"
+                  "password",
+                  "_csrf"
                 ]
               }
             }
@@ -243,6 +162,9 @@
               }
             }
           },
+          "303": {
+            "description": "Native form redirect to /"
+          },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
@@ -287,11 +209,137 @@
           {
             "name": "X-CSRF-Token",
             "in": "header",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             },
-            "description": "Token from GET /auth/csrf with the same cookies"
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          }
+        ]
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "operationId": "login",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  },
+                  "_csrf": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
           }
         ]
       }
@@ -338,6 +386,9 @@
           "204": {
             "description": "Success"
           },
+          "303": {
+            "description": "Native form redirect to /"
+          },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
@@ -382,13 +433,30 @@
           {
             "name": "X-CSRF-Token",
             "in": "header",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             },
-            "description": "Token from GET /auth/csrf with the same cookies"
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
           }
-        ]
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "_csrf": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        }
       }
     },
     "/live/{topic}": {
@@ -614,6 +682,27 @@
                   "body"
                 ]
               }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "_csrf": {
+                    "type": "string"
+                  },
+                  "room_id": {
+                    "type": "integer"
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "_csrf",
+                  "room_id",
+                  "body"
+                ]
+              }
             }
           }
         },
@@ -651,6 +740,9 @@
                 }
               }
             }
+          },
+          "303": {
+            "description": "Native form redirect to the conversation"
           },
           "401": {
             "description": "Sign in required or invalid credentials"
@@ -696,11 +788,11 @@
           {
             "name": "X-CSRF-Token",
             "in": "header",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             },
-            "description": "Token from GET /auth/csrf with the same cookies"
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
           }
         ]
       }
@@ -794,6 +886,11 @@
                       "sent_at"
                     ]
                   }
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1269,6 +1366,93 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/chat/{id}": {
+      "get": {
+        "operationId": "chat",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "description": "Member-only HTML. HX-Request true returns the page body. X-Inertia true or Accept application/json requests page data.",
+        "responses": {
+          "200": {
+            "description": "Chat",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "component": {
+                      "type": "string"
+                    },
+                    "props": {
+                      "type": "object",
+                      "properties": {
+                        "room_id": {
+                          "type": "integer"
+                        },
+                        "account_id": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "room_id",
+                        "account_id"
+                      ]
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "html": {
+                      "type": "string"
+                    },
+                    "flash": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "component",
+                    "props",
+                    "url",
+                    "version",
+                    "title",
+                    "html",
+                    "flash"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Login required"
+          },
+          "403": {
+            "description": "Membership required"
+          },
+          "409": {
+            "description": "Reload the page for a new version"
           }
         }
       }

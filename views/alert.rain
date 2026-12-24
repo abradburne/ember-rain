@@ -1,1 +1,1 @@
-<li><strong>{@room}</strong> · {@count} new</li>
+<li><button type="button"><span hidden>{@id}</span><strong>{@room}</strong> · {@count} new</button></li>

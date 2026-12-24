@@ -1,6 +1,3 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ember · Rain</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui;color:#292634;background:#fffcf6}
 main{display:grid;grid-template-columns:248px 1fr;height:100dvh}aside{background:#292434;color:#fffbef;padding:26px 16px;display:flex;flex-direction:column;overflow:auto}
@@ -47,208 +44,19 @@ dialog input:not([type=checkbox]),dialog select{display:block;width:100%;margin-
 #tools{display:flex;gap:5px;flex-wrap:wrap;justify-content:end}
 #divider{text-align:center;color:#954525;border-top:1px solid #e3b493;margin:6px auto 14px;font-size:12px}
 @media(max-width:680px){#alerts{grid-column:1/-1;margin:0;max-height:15vh;overflow:auto}#alerts summary{padding:4px 8px}#tools{max-width:128px}#preference,#mark{font-size:12px;padding:6px}header>div:first-child{min-width:0}}
-</style></head>
-<body><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
-<details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms"></nav>
-<div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages"></nav></div>
-<footer><label>Signed in</label><b id="identity">{@name}</b><button id="logout">Sign out</button></footer></aside>
-<section><header><div><h2 id="title">Welcome to Ember</h2><small id="members">Connecting…</small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
-<div id="feed" role="log" aria-live="polite"></div>
-<div><p id="notice" role="status"></p><form id="compose"><textarea rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button>Send ↑</button></form></div></section></main>
+nav a{display:block;padding:10px;color:#fffcf6;overflow-wrap:anywhere}
+#notifications{list-style:none;padding:0;margin:0}
+footer form{display:inline}
+</style><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
+<details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">{+rooms}</nav>
+<div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages">{+directs}</nav></div>
+<footer><label>Signed in</label><b id="identity">{@name}</b>{+logout}</footer></aside>
+<section><header><div><h2 id="title">{@title}</h2><small id="members"></small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
+<div id="feed" role="log" aria-live="polite">{+feed}</div>
+<div><p id="notice" role="status"></p>{+compose}</div></section></main>
 <dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
 <label id="nameField">Room name<input id="name" required maxlength="48" autocomplete="off" placeholder="e.g. Design"></label>
 <label id="kindField">Who can read this room?<select id="kind"><option value="open">Everyone · Open room</option><option value="closed">Selected people · Private room</option></select></label>
 <div id="picker"><label>People</label><small> · You’re included</small><div id="people"></div></div>
 <p id="warning"></p><p role="alert"></p>
 <div id="actions"><button type="button" id="cancel">Cancel</button><button id="save">Create</button></div></form></dialog>
-<script>
-const $=s=>document.querySelector(s),feed=$('#feed'),box=$('textarea'),modal=$('dialog')
-let selectedRoom=null,editing=null,direct=false
-let me=0,room=Number(sessionStorage.emberRoom),version=0,active=0,last='',stopped=false
-const sockets=new Map()
-const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n}
-function warn(error){$('#notice').textContent=error.message}
-async function api(path,data,method='POST'){
-  const csrf=data?(await api('auth/csrf')).token:''
-  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
-  if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
-  if(res.status===204)return
-  const value=await res.json()
-  if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status})
-  return value
-}
-function watch(topic){
-  if(sockets.has(topic)||stopped)return
-  const ws=new WebSocket('ws://'+location.host+'/live/'+topic)
-  sockets.set(topic,ws)
-  ws.onmessage=()=>refresh().catch(warn)
-  ws.onclose=()=>{
-    if(stopped||sockets.get(topic)!==ws)return
-    sockets.delete(topic)
-    if(active===topic){active=0;feed.replaceChildren();box.disabled=true;last=''}
-    setTimeout(async()=>{
-      try{await api('auth/me');if(topic===0||topic==="me")watch(topic);await refresh()}
-      catch(e){if(!stopped){warn(e);setTimeout(()=>watch(topic),4000)}}
-    },1200)
-  }
-}
-let displayed=0,reading='',boundary=0
-async function acknowledge(force=false){
-  const a=selectedRoom?.activity
-  if(!a?.unread||!room||selectedRoom.id!==room||!displayed||a.latest_id>displayed)return
-  if(!force&&(document.hidden||!document.hasFocus()||feed.scrollHeight-feed.scrollTop-feed.clientHeight>24||!boundary||a.first_id<boundary))return
-  const key=room+'-'+displayed
-  if(reading===key)return
-  reading=key
-  try{await api('rooms/'+room+'/read',{message_id:displayed},'PUT');await refresh()}
-  catch(e){warn(e)}finally{if(reading===key)reading=''}
-}
-$('#mark').onclick=()=>acknowledge(true)
-feed.addEventListener('scroll',()=>acknowledge())
-window.addEventListener('focus',()=>acknowledge())
-document.addEventListener('visibilitychange',()=>acknowledge())
-$('#preference').onchange=async e=>{
-  try{await api('rooms/'+room+'/involvement',{preference:e.target.value},'PUT');await refresh()}
-  catch(err){warn(err);e.target.value=selectedRoom.activity.preference}
-}
-function select(id){
-  displayed=boundary=0;$('#alerts').open=false
-  room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
-  refresh().catch(warn)
-}
-$('#logout').onclick=async()=>{try{await api('auth/logout',{});stopped=true;location.replace('/')}catch(e){warn(e)}}
-function updatePicker(){
-  const isOpen=!direct&&$('#kind').value==='open'
-  $('#picker').hidden=isOpen
-  $('#warning').textContent=direct?'The people in a direct conversation are fixed. Choose a different group to start another thread.':
-    isOpen?'Everyone, including future users, can read the entire history.':'Only selected people can read this room, including earlier messages.'
-}
-$('#kind').onchange=updatePicker
-async function roomDialog(mode){
-  editing=mode==='edit'?selectedRoom:null
-  direct=mode==='direct'
-  $('#nameField').hidden=$('#kindField').hidden=direct
-  $('#name').required=!direct
-  $('#name').value=editing?.name||''
-  $('#kind').value=editing?.visibility||'open'
-  $('#heading').textContent=direct?'New direct message':editing?'Edit room':'New room'
-  $('#save').textContent=direct?'Open conversation':editing?'Save changes':'Create'
-  $('dialog [role=alert]').textContent=''
-  const [users,members]=await Promise.all([api('users'),editing?api('rooms/'+editing.id+'/memberships'):[]])
-  $('#people').replaceChildren(...users.filter(u=>u.id!==me).map(u=>{
-    const label=el('label',''),input=document.createElement('input')
-    input.type='checkbox';input.value=u.id;input.checked=members.some(m=>m.user_id===u.id)
-    label.append(input,el('span',u.name));return label
-  }))
-  updatePicker();modal.showModal()
-}
-$('#create').onclick=()=>roomDialog('new').catch(warn)
-$('#dm').onclick=()=>roomDialog('direct').catch(warn)
-$('#details').onclick=()=>roomDialog('edit').catch(warn)
-$('#cancel').onclick=()=>modal.close()
-$('dialog form').onsubmit=async e=>{
-  e.preventDefault()
-  const user_ids=Array.from(document.querySelectorAll('#people input:checked'),x=>Number(x.value))
-  const visibility=$('#kind').value
-  if(editing?.visibility==='closed'&&visibility==='open'&&!confirm('Make all previous messages visible to everyone?'))return
-  $('#save').disabled=true
-  try{
-    const r=direct?await api('directs',{user_ids}):await api(editing?'rooms/'+editing.id:'rooms',
-      {name:$('#name').value.trim(),visibility,user_ids:visibility==='closed'?user_ids:[]},editing?'PUT':'POST')
-    modal.close();select(r.id)
-  }catch(e){$('dialog [role=alert]').textContent=e.message}
-  finally{$('#save').disabled=false}
-}
-async function refresh(){
-  const ticket=++version
-  const [users,rooms]=await Promise.all([api('users'),api('rooms')])
-  if(ticket!==version)return
-  const person=id=>users.find(x=>x.id===id)?.name||'User '+id
-  if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
-  if(!rooms.some(x=>x.id===room)){
-    room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
-  }
-  sessionStorage.emberRoom=room
-  if(active&&active!==room){
-    const old=sockets.get(active);sockets.delete(active);old?.close();active=0
-  }
-  if(room){active=room;watch(room)}
-  let members=[],posts=[]
-  if(room){
-    try{[members,posts]=await Promise.all([api('rooms/'+room+'/memberships'),api('rooms/'+room+'/messages')])}
-    catch(e){if(ticket===version&&e.status===403){feed.replaceChildren();box.disabled=true;last='';return refresh()}throw e}
-  }
-  if(ticket!==version)return
-  selectedRoom=rooms.find(x=>x.id===room)
-  const joined=!!selectedRoom
-  const button=x=>{
-    const b=el('button',x.name);b.className=x.id===room?'active':''
-    b.dataset.kind=x.visibility;b.title=x.visibility==='closed'?'Private room':x.name
-    if(x.id===room)b.setAttribute('aria-current','page')
-    if(x.activity.unread){
-      const badge=el('span',String(x.activity.unread))
-      badge.className='badge'+(x.activity.alerts?' alert':'')
-      badge.setAttribute('aria-label',x.activity.unread+' unread, '+x.activity.alerts+' alerts')
-      b.prepend(badge)
-    }
-    b.onclick=()=>select(x.id);return b
-  }
-  const alerts=rooms.filter(x=>x.activity.alerts).sort((a,b)=>b.activity.latest_id-a.activity.latest_id)
-  const count=alerts.reduce((n,x)=>n+x.activity.alerts,0)
-  document.title=(count?'('+count+') ':'')+'Ember · Rain'
-  $('#alerts').hidden=!count
-  $('#alerts summary').textContent=count+(count===1?' notification':' notifications')
-  $('#alerts div').replaceChildren(...alerts.map(x=>{
-    const b=el('button',x.name+' · '+x.activity.alerts)
-    b.onclick=()=>select(x.id);return b
-  }))
-  $('#preference').hidden=!joined
-  $('#mark').hidden=!selectedRoom?.activity.unread
-  if(joined)$('#preference').value=selectedRoom.activity.preference
-  $('#rooms').replaceChildren(...rooms.filter(x=>x.visibility!=='direct').map(button))
-  $('#directs').replaceChildren(...rooms.filter(x=>x.visibility==='direct').map(button))
-  const current=$('nav button.active')
-  if(current&&current.parentElement.scrollWidth>current.parentElement.clientWidth){
-    const nav=current.parentElement
-    nav.scrollLeft+=current.getBoundingClientRect().left-nav.getBoundingClientRect().left
-  }
-  $('#title').textContent=selectedRoom?.name||'Welcome to Ember'
-  const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
-  $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
-  $('#details').hidden=!selectedRoom?.manage
-  box.disabled=$('#compose button').disabled=!joined
-  box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
-  $('#notice').textContent=''
-  const key=JSON.stringify([room,joined,users,posts])
-  displayed=posts[0]?.id||0
-  boundary=posts.at(-1)?.id||0
-  if(last===key){acknowledge();return}
-  const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
-  last=key;feed.replaceChildren()
-  if(!posts.length){
-    const d=el('div','');d.id='empty'
-    d.append(el('h2',!room?'Start a conversation':'Start the conversation'),el('p',!room?'Use + to create a room or send a direct message.':'Send the first message here.'))
-    feed.append(d)
-  }
-  for(const post of posts.reverse()){
-    if(post.id===selectedRoom.activity.first_id){
-      const line=el('div','New messages');line.id='divider';feed.append(line)
-    }
-    const name=person(post.creator_id),a=el('article',''),d=el('div','')
-    d.append(el('b',name),el('small',post.sent_at?new Date(post.sent_at).toLocaleString():''),el('p',post.body))
-    a.append(el('i',Array.from(name)[0]||'?'),d);feed.append(a)
-  }
-  if(bottom)feed.scrollTop=feed.scrollHeight
-  requestAnimationFrame(()=>acknowledge())
-}
-box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
-$('#compose').onsubmit=async e=>{
-  e.preventDefault();const body=box.value.trim(),to=room
-  if(!body||box.disabled)return
-  box.value=''
-  try{await api('messages',{room_id:room,body});$('#notice').textContent='';last='';await refresh()}
-  catch(err){if(room===to)box.value=body;warn(err)}
-}
-box.disabled=true
-api('auth/me').then(user=>{me=user.id;watch(0);watch('me');return refresh()}).catch(warn)
-</script></body></html>

@@ -1,6 +1,6 @@
 # Campfire alignment
 
-Checked against [basecamp/once-campfire at 2581117](https://github.com/basecamp/once-campfire/blob/2581117b9a4e02200b33a02a711bdaecfa89e510/README.md). This is a behavioral comparison with the Rails implementation. Ember uses Blood and Rain, with JSON endpoints and WebSocket invalidations.
+Checked against [basecamp/once-campfire at 2581117](https://github.com/basecamp/once-campfire/blob/2581117b9a4e02200b33a02a711bdaecfa89e510/README.md). This is a behavioral comparison with the Rails implementation. Ember uses Blood and Rain, with server-rendered HTML, JSON endpoints and WebSocket invalidations.
 
 | Upstream behavior | Ember verification |
 | --- | --- |

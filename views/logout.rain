@@ -1,0 +1,1 @@
+<form method="post" action="/auth/logout" data-rain-form data-redirect="/">{+csrf}<button id="logout">Sign out</button></form>
