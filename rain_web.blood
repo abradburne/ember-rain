@@ -56,6 +56,84 @@ priv struct CredentialRow {
 
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+    activity_schema()?
+}
+
+/// Use a stable, positive, increasing event id within each topic.
+/// Authorize the topic in the application before reading or changing state.
+priv fn activity_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_subscriptions(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,preference TEXT NOT NULL DEFAULT '',through_id INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,topic)); CREATE TABLE IF NOT EXISTS rain_pending(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,event_id INTEGER NOT NULL,alert INTEGER NOT NULL,PRIMARY KEY(account_id,topic,event_id))")?
+}
+
+@derive(std.Json, sql.Row)
+pub struct Activity {
+    pub unread: i64,
+    pub alerts: i64,
+    pub first_id: i64,
+    pub latest_id: i64,
+    pub preference: str,
+}
+
+priv fn activity(account: i64, topic: i64, fallback: str) -> Activity needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) AS unread,coalesce(sum(alert),0) AS alerts,coalesce(min(event_id),0) AS first_id,coalesce(max(event_id),0) AS latest_id,coalesce((SELECT nullif(preference,'') FROM rain_subscriptions WHERE account_id=$account AND topic=$topic),$fallback) AS preference FROM rain_pending WHERE account_id=$account AND topic=$topic".query_opt<Activity>()? ?? fail sql.Error.Internal
+}
+
+priv fn set_preference(account: i64, topic: i64, value: str) needs { sql.Db } fails { sql.Error } {
+    if value != "everything" && value != "mentions" && value != "nothing" { fail sql.Error.Usage }
+    let _ = sql"INSERT INTO rain_subscriptions(account_id,topic,preference) VALUES($account,$topic,$value) ON CONFLICT(account_id,topic) DO UPDATE SET preference=excluded.preference".exec()?
+}
+
+/// Record in the same transaction as the event. Notify only after commit.
+priv fn record_activity(account: i64, topic: i64, event: i64, actor: i64, targeted: bool, fallback: str) needs { sql.Db } fails { sql.Error } {
+    if account == actor { return }
+    if event <= 0 { fail sql.Error.Usage }
+    let mention = if targeted { 1i64 } else { 0i64 }
+    let _ = sql"INSERT INTO rain_pending(account_id,topic,event_id,alert) SELECT $account,$topic,$event,CASE coalesce(nullif(s.preference,''),$fallback) WHEN 'everything' THEN 1 WHEN 'mentions' THEN $mention ELSE 0 END FROM (SELECT 1) AS seed LEFT JOIN rain_subscriptions s ON s.account_id=$account AND s.topic=$topic WHERE $event>coalesce(s.through_id,0) ON CONFLICT DO NOTHING".exec()?
+}
+
+/// Call within a write transaction after validating the event belongs to the topic.
+priv fn read_through(account: i64, topic: i64, event: i64) needs { sql.Db } fails { sql.Error } {
+    if event <= 0 { fail sql.Error.Usage }
+    let _ = sql"INSERT INTO rain_subscriptions(account_id,topic,through_id) VALUES($account,$topic,$event) ON CONFLICT(account_id,topic) DO UPDATE SET through_id=max(through_id,excluded.through_id)".exec()?
+    let _ = sql"DELETE FROM rain_pending WHERE account_id=$account AND topic=$topic AND event_id<=$event".exec()?
+}
+
+priv fn forget_activity(account: i64, topic: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM rain_pending WHERE account_id=$account AND topic=$topic".exec()?
+    let _ = sql"DELETE FROM rain_subscriptions WHERE account_id=$account AND topic=$topic".exec()?
+}
+
+/// Explicit HTML requests (including htmx) opt into a compiled partial. JSON by default.
+priv fn wants_fragment(req: http.Request) -> bool {
+    (req.header("hx-request") ?? "") == "true" || (req.header("accept") ?? "").split(",")[0].trim() == "text/html"
+}
+
+priv fn private_variant(move response: http.Response) -> http.Response {
+    response.with_header("Vary","Accept, HX-Request, Cookie")
+}
+
+test "activity isolates topics, ignores self, retries and late events, and keeps newer alerts" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let _ = test_session("Reader")?
+        record_activity(1,7,1,1,true,"everything")?
+        record_activity(1,7,2,2,false,"mentions")?
+        record_activity(1,7,3,2,true,"mentions")?
+        record_activity(1,7,3,2,true,"mentions")?
+        let a = activity(1,7,"mentions")?
+        assert a.unread == 2 && a.alerts == 1 && a.first_id == 2
+        assert activity(1,8,"mentions")?.unread == 0
+        read_through(1,7,2)?
+        read_through(1,7,1)?
+        record_activity(1,7,2,2,true,"everything")?
+        set_preference(1,7,"nothing")?
+        record_activity(1,7,4,2,true,"everything")?
+        let b = activity(1,7,"everything")?
+        assert b.unread == 2 && b.alerts == 1 && b.first_id == 3 && b.latest_id == 4
+        forget_activity(1,7)?
+        assert activity(1,7,"everything")?.unread == 0
+    }
 }
 
 priv fn web_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
@@ -304,6 +382,7 @@ priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Ran
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let routes = endpoints()
         for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
+        web_routes(mut b)?
         b.add_endpoint(http.post_route("/auth/register"),900001)?
         b.add_endpoint(http.post_route("/auth/login"),900002)?
         b.add_endpoint(http.post_route("/auth/logout"),900003)?
@@ -337,7 +416,7 @@ priv layer RainStream: http.StreamApp needs { sql.Db, std.sys.Clock, std.sys.Ran
             forbidden()
         } else { guarded(req,token) }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
-        http.write_response(mut tx,response.with_header("Cache-Control","no-store"),date,close,mode)
+        http.write_response(mut tx,response.with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
         .Respond
     }
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}

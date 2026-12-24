@@ -67,3 +67,66 @@ test "open rooms include existing users and later registrations" {
         assert roster(1)?.len() == 3
     }
 }
+
+test "unread persists independently of alerts and acknowledgements never cross rooms or sessions" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        let sam = test_session("Sam")?
+        let closed = r#"{"name":"<Plans>","visibility":"closed","user_ids":[2]}"#
+        assert as_user(ada,.Post,"/rooms",closed).status == 201
+        assert as_user(ada,.Post,"/messages",r#"{"room_id":1,"body":"@Maxwell"}"#).status == 201
+        assert as_user(max,.Get,"/notifications").body_text()? == "[]"
+        assert as_user(max,.Get,"/rooms").body_text()?.contains(r#""unread":1"#)
+        assert as_user(ada,.Post,"/messages",r#"{"room_id":1,"body":"Hi @Max!"}"#).status == 201
+        assert as_user(max,.Get,"/notifications").body_text()?.contains(r#""alerts":1"#)
+        let html = http.call_req(http.TestReq.new(.Get,"/notifications").header("Cookie",max).header("HX-Request","true"))
+        assert html.body_text()?.contains("&lt;Plans&gt;")
+        assert as_user(ada,.Get,"/notifications").body_text()? == "[]"
+        assert as_user(sam,.Get,"/notifications").body_text()? == "[]"
+        assert as_user("",.Get,"/notifications").status == 401
+        let receipt = r#"{"message_id":1}"#
+        assert as_user(sam,.Put,"/rooms/1/read",receipt).status == 403
+        assert as_user(max,.Put,"/rooms/1/read",receipt).body_text()?.contains(r#""first_id":2"#)
+        assert as_user(max,.Put,"/rooms/1/read",r#"{"message_id":999}"#).status == 422
+        assert as_user(ada,.Post,"/directs",r#"{"user_ids":[2]}"#).status == 200
+        assert as_user(ada,.Post,"/messages",r#"{"room_id":2,"body":"hello"}"#).status == 201
+        assert as_user(max,.Put,"/rooms/1/read",r#"{"message_id":3}"#).status == 422
+        assert as_user(max,.Put,"/rooms/2/read",receipt).status == 422
+        assert as_user(max,.Get,"/notifications").body_text()?.contains(r#""preference":"everything""#)
+        assert as_user(max,.Put,"/rooms/2/read",r#"{"message_id":3}"#).body_text()?.contains(r#""unread":0"#)
+        assert as_user(max,.Post,"/auth/logout","{}").status == 204
+        assert as_user(max,.Get,"/notifications").status == 401
+        assert as_user(max,.Put,"/rooms/1/read",receipt).status == 401
+    }
+}
+
+test "preferences survive edits and revocation erases pending activity" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        let sam = test_session("Sam")?
+        let closed = r#"{"name":"Plans","visibility":"closed","user_ids":[2]}"#
+        assert as_user(ada,.Post,"/rooms",closed).status == 201
+        let mute = r#"{"preference":"nothing"}"#
+        assert as_user(sam,.Put,"/rooms/1/involvement",mute).status == 403
+        assert as_user(max,.Put,"/rooms/1/involvement",r#"{"preference":"bad"}"#).status == 422
+        assert as_user(max,.Put,"/rooms/1/involvement",mute).status == 200
+        assert as_user(ada,.Put,"/rooms/1",closed).status == 200
+        assert as_user(ada,.Post,"/messages",r#"{"room_id":1,"body":"@Max"}"#).status == 201
+        assert as_user(max,.Get,"/notifications").body_text()? == "[]"
+        assert as_user(max,.Get,"/rooms").body_text()?.contains(r#""unread":1"#)
+        assert as_user(max,.Put,"/rooms/1/involvement",r#"{"preference":"everything"}"#).status == 200
+        assert as_user(ada,.Post,"/messages",r#"{"room_id":1,"body":"update"}"#).status == 201
+        assert as_user(max,.Get,"/notifications").body_text()?.contains("Plans")
+        assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed"}"#).status == 200
+        assert as_user(max,.Get,"/notifications").body_text()? == "[]"
+        assert as_user(ada,.Put,"/rooms/1",closed).status == 200
+        let a = activity(2,1,"mentions")?
+        assert a.unread == 0 && a.preference == "mentions"
+    }
+}

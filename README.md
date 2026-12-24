@@ -35,3 +35,14 @@ Use `rain routes` for the public API and `rain inspect` for internal models. Use
 - /live/0 announces open directory changes. /live/me sends private invalidations only to the affected account. /live/{room_id} rechecks access before delivering a change. Refetch on reconnect. The latest 100 messages are shown.
 
 See AGENTS.md for verification.
+
+## Unread messages and notifications
+
+Run `rain migrate` even on an existing version 12 database. This creates Rain's runtime activity tables. Existing history starts read. No database reset is needed.
+
+The sidebar counts unread messages. Orange badges, the notification list and the tab title indicate alerts. Rooms default to mentions, directs to all messages. Choose Muted to keep unread counts without new alerts. Mention someone using their exact name, e.g. `@Max` or `@{Max Turner}`. Alerts are in-app only. Opening a conversation in a focused, visible tab at the bottom acknowledges the displayed window. When earlier unread messages fall outside the latest 100, use Mark all read explicitly.
+
+- GET /rooms includes activity for the current account only. GET /notifications lists conversations with pending alerts. JSON is the default. Request text/html or HX-Request true for a rendered list.
+- PUT /rooms/{id}/read with `{"message_id":42}` acknowledges through a message in that conversation. Sending an older ID is safe. GET requests have no read side effects.
+- PUT /rooms/{id}/involvement with `{"preference":"mentions"}` affects future messages. Allowed values are everything, mentions and nothing.
+- Refetch on /live/me changes and reconnect. Use same-origin cookies. Never send a recipient identity for read state. Removing a member clears their pending state and preferences.

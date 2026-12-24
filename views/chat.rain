@@ -38,12 +38,21 @@ dialog input:not([type=checkbox]),dialog select{display:block;width:100%;margin-
 #actions{display:flex;justify-content:end;gap:10px}#cancel{background:#f4eef2}
 #members{display:block;overflow-wrap:anywhere}dialog [role=alert]{color:#933322}
 @media(max-width:680px){#channels{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center}#channels nav{flex:1 0 65%;display:flex;gap:4px}#channels nav button{flex:none;margin:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}#channels .group{margin:0;width:33%;padding-right:6px}.group label{display:block;font-size:10px;margin:0;letter-spacing:0}#identity{display:inline;margin:0 6px 0 0}#logout{width:auto;margin:0}footer{text-align:right}#details{font-size:12px;padding:8px}h2{font-size:18px}#members{max-height:40px;overflow:auto}}
+
+.badge{float:right;border-radius:20px;padding:1px 7px;font-size:12px;background:#e8ddf3;color:#322139;margin-left:5px}
+.badge.alert{background:#ffad75}#alerts{margin:0 0 8px;text-align:left;background:#473a52;font-size:13px}
+#alerts button{font-size:13px;text-align:left;padding:6px 9px;overflow-wrap:anywhere}
+#alerts summary{padding:8px;cursor:pointer}
+#preference,#mark{background:#f1e9de;font-size:13px;padding:8px}
+#tools{display:flex;gap:5px;flex-wrap:wrap;justify-content:end}
+#divider{text-align:center;color:#954525;border-top:1px solid #e3b493;margin:6px auto 14px;font-size:12px}
+@media(max-width:680px){#alerts{grid-column:1/-1;margin:0;max-height:15vh;overflow:auto}#alerts summary{padding:4px 8px}#tools{max-width:128px}#preference,#mark{font-size:12px;padding:6px}header>div:first-child{min-width:0}}
 </style></head>
 <body><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
-<div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms"></nav>
+<details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms"></nav>
 <div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages"></nav></div>
 <footer><label>Signed in</label><b id="identity">{@name}</b><button id="logout">Sign out</button></footer></aside>
-<section><header><div><h2 id="title">Welcome to Ember</h2><small id="members">Connecting…</small></div><button hidden id="details">Edit room</button></header>
+<section><header><div><h2 id="title">Welcome to Ember</h2><small id="members">Connecting…</small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
 <div id="feed" role="log" aria-live="polite"></div>
 <div><p id="notice" role="status"></p><form id="compose"><textarea rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button>Send ↑</button></form></div></section></main>
 <dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
@@ -82,7 +91,27 @@ function watch(topic){
     },1200)
   }
 }
+let displayed=0,reading='',boundary=0
+async function acknowledge(force=false){
+  const a=selectedRoom?.activity
+  if(!a?.unread||!room||selectedRoom.id!==room||!displayed||a.latest_id>displayed)return
+  if(!force&&(document.hidden||!document.hasFocus()||feed.scrollHeight-feed.scrollTop-feed.clientHeight>24||!boundary||a.first_id<boundary))return
+  const key=room+'-'+displayed
+  if(reading===key)return
+  reading=key
+  try{await api('rooms/'+room+'/read',{message_id:displayed},'PUT');await refresh()}
+  catch(e){warn(e)}finally{if(reading===key)reading=''}
+}
+$('#mark').onclick=()=>acknowledge(true)
+feed.addEventListener('scroll',()=>acknowledge())
+window.addEventListener('focus',()=>acknowledge())
+document.addEventListener('visibilitychange',()=>acknowledge())
+$('#preference').onchange=async e=>{
+  try{await api('rooms/'+room+'/involvement',{preference:e.target.value},'PUT');await refresh()}
+  catch(err){warn(err);e.target.value=selectedRoom.activity.preference}
+}
 function select(id){
+  displayed=boundary=0;$('#alerts').open=false
   room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   refresh().catch(warn)
 }
@@ -155,8 +184,26 @@ async function refresh(){
     const b=el('button',x.name);b.className=x.id===room?'active':''
     b.dataset.kind=x.visibility;b.title=x.visibility==='closed'?'Private room':x.name
     if(x.id===room)b.setAttribute('aria-current','page')
+    if(x.activity.unread){
+      const badge=el('span',String(x.activity.unread))
+      badge.className='badge'+(x.activity.alerts?' alert':'')
+      badge.setAttribute('aria-label',x.activity.unread+' unread, '+x.activity.alerts+' alerts')
+      b.prepend(badge)
+    }
     b.onclick=()=>select(x.id);return b
   }
+  const alerts=rooms.filter(x=>x.activity.alerts).sort((a,b)=>b.activity.latest_id-a.activity.latest_id)
+  const count=alerts.reduce((n,x)=>n+x.activity.alerts,0)
+  document.title=(count?'('+count+') ':'')+'Ember · Rain'
+  $('#alerts').hidden=!count
+  $('#alerts summary').textContent=count+(count===1?' notification':' notifications')
+  $('#alerts div').replaceChildren(...alerts.map(x=>{
+    const b=el('button',x.name+' · '+x.activity.alerts)
+    b.onclick=()=>select(x.id);return b
+  }))
+  $('#preference').hidden=!joined
+  $('#mark').hidden=!selectedRoom?.activity.unread
+  if(joined)$('#preference').value=selectedRoom.activity.preference
   $('#rooms').replaceChildren(...rooms.filter(x=>x.visibility!=='direct').map(button))
   $('#directs').replaceChildren(...rooms.filter(x=>x.visibility==='direct').map(button))
   const current=$('nav button.active')
@@ -172,7 +219,9 @@ async function refresh(){
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
   $('#notice').textContent=''
   const key=JSON.stringify([room,joined,users,posts])
-  if(last===key)return
+  displayed=posts[0]?.id||0
+  boundary=posts.at(-1)?.id||0
+  if(last===key){acknowledge();return}
   const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70||!last
   last=key;feed.replaceChildren()
   if(!posts.length){
@@ -181,11 +230,15 @@ async function refresh(){
     feed.append(d)
   }
   for(const post of posts.reverse()){
+    if(post.id===selectedRoom.activity.first_id){
+      const line=el('div','New messages');line.id='divider';feed.append(line)
+    }
     const name=person(post.creator_id),a=el('article',''),d=el('div','')
     d.append(el('b',name),el('small',post.sent_at?new Date(post.sent_at).toLocaleString():''),el('p',post.body))
     a.append(el('i',Array.from(name)[0]||'?'),d);feed.append(a)
   }
   if(bottom)feed.scrollTop=feed.scrollHeight
+  requestAnimationFrame(()=>acknowledge())
 }
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
 $('#compose').onsubmit=async e=>{

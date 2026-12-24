@@ -1,5 +1,68 @@
 namespace app
 
+priv fn web_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_endpoint(http.get_route("/notifications"),1000000)?
+    b.add_endpoint(http.put_route("/rooms/{id}/read"),1000001)?
+    b.add_endpoint(http.put_route("/rooms/{id}/involvement"),1000002)?
+}
+
+@derive(std.Json, Copy)
+priv struct Receipt { message_id: i64 }
+@derive(std.Json)
+priv struct Involvement { preference: str }
+
+priv fn default_alerts(room: Room) -> str {
+    if room.visibility == "direct" { return "everything" }
+    "mentions"
+}
+
+priv fn mentioned(body: str, name: str) -> bool {
+    let text = " $body "
+    for mark in ["\n","\r","\t",",",".","!","?",":",";","(",")"] { text = text.replace(mark," ") }
+    text.contains(" @$name ") || body.contains("@{$name}")
+}
+
+priv fn deliver(post: Message, room: Room, members: Vec<Membership>) needs { sql.Db } fails { sql.Error } {
+    for m in members {
+        if m.user_id == post.creator_id { continue }
+        let .Some(reader) = find_users(m.user_id)? else { fail sql.Error.Internal }
+        record_activity(reader.id,room.id,post.id,post.creator_id,mentioned(post.body,reader.name),default_alerts(room))?
+    }
+}
+
+priv fn inbox(user: Principal, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let items: Vec<Summary> = []
+    for item in directory(user)? {
+        if item.activity.alerts > 0 { items.push(item.clone()) }
+    }
+    if wants_fragment(req) {
+        let html = "<ul id=\"notifications\">"
+        for item in items { html.push(view_alert(item.name,std.text.show(item.activity.alerts))) }
+        html.push("</ul>")
+        return private_variant(http.Response.html(200,http.SafeHtml.raw_trusted(html)))
+    }
+    private_variant(http.Response.json(200,items))
+}
+
+priv fn change_activity(user: Principal, req: http.Request, path: str) -> http.Response needs { sql.Db, Live } fails { sql.Error } {
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? return forbidden()
+    let .Some(room) = find_rooms(id)? else { return forbidden() }
+    if path == "/rooms/{id}/read" {
+        let input = std.json.decode_bytes<Receipt>(req.body_bytes()) ?? return invalid_input()
+        let .Some(post) = find_messages(input.message_id)? else { return invalid_input() }
+        if post.room_id != id { return invalid_input() }
+        sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } { read_through(user.id,id,post.id)? }
+        })?
+    } else {
+        let input = std.json.decode_bytes<Involvement>(req.body_bytes()) ?? return invalid_input()
+        if input.preference != "nothing" && input.preference != "everything" && input.preference != "mentions" { return invalid_input() }
+        set_preference(user.id,id,input.preference)?
+    }
+    Live.notify(user.id)
+    http.Response.json(200,activity(user.id,id,default_alerts(room))?)
+}
+
 priv fn web_page(actor: Option<Principal>) -> str {
     if actor is .Some(user) { return view_chat(user.name) }
     view_signin()
@@ -35,11 +98,15 @@ priv fn web_subscribe(user: Principal, topic: i64) -> bool needs { sql.Db } fail
 priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db } fails { sql.Error } {
     let path = req.route_pattern() ?? return false
     if req.method() == .Get {
-        if path == "/rooms" || path == "/users" { return true }
+        if path == "/notifications" || path == "/rooms" || path == "/users" { return true }
         if path == "/rooms/{id}/memberships" || path == "/rooms/{id}/messages" {
             let room = std.num.parse_i64(req.param(0) ?? "") ?? return false
             return member(user.id,room)?
         }
+    }
+    if req.method() == .Put && (path == "/rooms/{id}/read" || path == "/rooms/{id}/involvement") {
+        let room = std.num.parse_i64(req.param(0) ?? "") ?? return false
+        return member(user.id,room)?
     }
     if req.method() == .Put && path == "/rooms/{id}" {
         let id = std.num.parse_i64(req.param(0) ?? "") ?? return false
@@ -69,6 +136,7 @@ priv struct Summary {
     visibility: str,
     creator_id: i64,
     manage: bool,
+    activity: Activity,
 }
 
 priv fn roster(room_id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
@@ -88,6 +156,7 @@ priv fn summary(user: Principal, room: Room) -> Summary needs { sql.Db } fails {
     }
     let kind = if room.visibility.is_empty() { "open" } else { room.visibility.clone() }
     Summary { id: room.id, name, visibility: move kind, creator_id: room.creator_id,
+        activity: activity(user.id,room.id,default_alerts(room))?,
         manage: room.creator_id == user.id && room.visibility != "direct" }
 }
 
@@ -118,6 +187,11 @@ priv fn write_room(user: Principal, storage: str, input: RoomInput, ids: Vec<i64
         let .Some(old) = find_rooms(edit)? else { fail sql.Error.NotFound }
         let scope = access(user,old)?
         if !can_manage(scope) { fail sql.Error.Usage }
+        if input.visibility == "closed" {
+            for m in roster(edit)? {
+                if !ids.contains(m.user_id) { forget_activity(m.user_id,edit)? }
+            }
+        }
         key = old.name.clone()
         target = .Some(edit)
         let _ = sql"DELETE FROM memberships WHERE room_id=$edit".exec()?
@@ -145,6 +219,7 @@ priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid
 priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let path = req.route_pattern() ?? return forbidden()
     if req.method() == .Get {
+        if path == "/notifications" { return inbox(user,req)? }
         if path == "/rooms" { return http.Response.json(200,directory(user)?) }
         if path == "/users" { return http.Response.json(200,sql"SELECT * FROM users ORDER BY name".query_as<User>()?) }
         if path == "/rooms/{id}/memberships" {
@@ -153,6 +228,7 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         }
         return dispatch(req)?
     }
+    if path == "/rooms/{id}/read" || path == "/rooms/{id}/involvement" { return change_activity(user,req,path)? }
     if path == "/rooms" || path == "/rooms/{id}" {
         let input = std.json.decode_bytes<RoomInput>(req.body_bytes()) ?? return invalid_input()
         let name = input.name.trim()
@@ -187,9 +263,20 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         if !member(user.id,input.room_id)? { return forbidden() }
         let body = input.body.trim()
         if body.is_empty() || body.len() > 16000 { return invalid_input() }
-        let .Some(post) = save_messages(.None,DraftMessage {
-            room_id: input.room_id, creator_id: user.id, body, sent_at: std.sys.Clock.wall().ns / 1000000,
-        })? else { return invalid_input() }
+        let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
+        let members = roster(room.id)?
+        let sent_at = std.sys.Clock.wall().ns / 1000000
+        let post = sql.tx_write(|mut tx: sql.Tx| -> Message {
+            provide { sql.InTx(tx.id()) } {
+                if !member(user.id,room.id)? { fail sql.Error.Usage }
+                let .Some(saved) = save_messages(.None,DraftMessage {
+                    room_id: room.id, creator_id: user.id, body: body.clone(), sent_at,
+                })? else { fail sql.Error.Internal }
+                deliver(saved,room,members)?
+                saved
+            }
+        })?
+        for m in members { if m.user_id != user.id { Live.notify(m.user_id) } }
         Live.publish(input.room_id)
         return http.Response.json(201,post)
     }

@@ -34,6 +34,9 @@
           },
           "manage": {
             "type": "boolean"
+          },
+          "activity": {
+            "$ref": "#/components/schemas/Activity"
           }
         },
         "required": [
@@ -41,8 +44,45 @@
           "name",
           "visibility",
           "creator_id",
-          "manage"
+          "manage",
+          "activity"
         ]
+      },
+      "Activity": {
+        "type": "object",
+        "properties": {
+          "unread": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "alerts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "latest_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "preference": {
+            "enum": [
+              "mentions",
+              "everything",
+              "nothing"
+            ]
+          }
+        },
+        "required": [
+          "unread",
+          "alerts",
+          "first_id",
+          "latest_id",
+          "preference"
+        ],
+        "description": "Pending messages for the signed-in user. Zero IDs mean no unread messages. Changing preference affects future alerts."
       }
     }
   },
@@ -500,6 +540,152 @@
           },
           "422": {
             "description": "Invalid selection"
+          }
+        }
+      }
+    },
+    "/notifications": {
+      "get": {
+        "operationId": "listNotifications",
+        "description": "Conversations with pending alerts. Send Accept text/html or HX-Request true for an escaped list fragment.",
+        "responses": {
+          "200": {
+            "description": "Pending alerts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Conversation"
+                  }
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/read": {
+      "put": {
+        "operationId": "readThrough",
+        "description": "Clear pending activity through a message in this conversation. Safe to retry.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "message_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "message_id"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated activity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Activity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Membership required"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/involvement": {
+      "put": {
+        "operationId": "setInvolvement",
+        "description": "Set future alerts for this member. Muted messages still count as unread.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "preference": {
+                    "enum": [
+                      "mentions",
+                      "everything",
+                      "nothing"
+                    ]
+                  }
+                },
+                "required": [
+                  "preference"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated activity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Activity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Membership required"
+          },
+          "422": {
+            "description": "Invalid input"
           }
         }
       }
