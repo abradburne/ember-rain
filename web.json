@@ -1954,6 +1954,9 @@
               }
             }
           },
+          "202": {
+            "description": "Image processing queued. Retry after one second."
+          },
           "401": {
             "description": "Sign in required"
           },
@@ -1995,6 +1998,9 @@
               }
             }
           },
+          "202": {
+            "description": "Image processing queued. Retry after one second."
+          },
           "401": {
             "description": "Sign in required"
           },
@@ -2008,6 +2014,188 @@
             "description": "No safe preview"
           }
         }
+      }
+    },
+    "/rooms/{id}/uploads/resume": {
+      "post": {
+        "operationId": "resumeAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "filename": {
+                    "type": "string"
+                  },
+                  "byte_size": {
+                    "type": "integer"
+                  },
+                  "hashes": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "filename",
+                  "byte_size",
+                  "hashes"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed offset and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "received": {
+                      "type": "integer"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "received",
+                    "expires"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/uploads/part": {
+      "post": {
+        "operationId": "appendAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Rain-Upload",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Upload-Offset",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed offset and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "received": {
+                      "type": "integer"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "received",
+                    "expires"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "409": {
+            "description": "Invalid offset, digest or grant"
+          },
+          "413": {
+            "description": "Part exceeds 512 KiB"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        },
+        "x-rain-part": true
       }
     }
   }

@@ -14,11 +14,15 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown, binary = false): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
-  if (file) {
+  if (part) {
+    headers['Content-Type'] = 'application/octet-stream'
+    headers['X-Rain-Upload'] = part.token
+    headers['Upload-Offset'] = String(part.offset)
+  } else if (file) {
     headers['Content-Type'] = 'application/octet-stream'
     headers['X-Rain-Filename'] = encodeURIComponent(file.name)
   } else if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -27,7 +31,8 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
     headers['X-CSRF-Token'] = token.token
   }
   const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
-    body: file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+    body: part ? body as Blob : file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+  if (binary && result.status === 202) throw new RainError(202, 'Processing')
   if (binary && result.ok) return await result.blob() as T
   const text = await result.text()
   let data: unknown
@@ -35,6 +40,39 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   catch { throw new RainError(result.status, text) }
   if (!result.ok) throw new RainError(result.status, data)
   return data as T
+}
+
+export type UploadCursor = { token: string; received: number; expires: number }
+
+export async function multipart<T>(file: File, actions: {
+  resume: (input: {filename: string; byte_size: number; hashes: string}) => Promise<UploadCursor>
+  part: (token: string, offset: number, body: Blob) => Promise<UploadCursor>
+  complete: (input: {token: string}) => Promise<T>
+  progress?: (received: number, total: number) => void
+  signal?: AbortSignal
+}): Promise<T> {
+  const size = 524288
+  if (!file.size || file.size > 33554432) throw new RangeError('Choose a non-empty file up to 32 MiB')
+  let hashes = ''
+  for (let i = 0; i < file.size; i += size) {
+    actions.signal?.throwIfAborted()
+    const block = await file.slice(i, i + size).arrayBuffer()
+    const digest = await crypto.subtle.digest('SHA-256', block)
+    hashes += Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  }
+  actions.signal?.throwIfAborted()
+  const grant = await actions.resume({filename:file.name, byte_size:file.size, hashes})
+  let offset = grant.received
+  actions.progress?.(offset, file.size)
+  while (offset < file.size) {
+    actions.signal?.throwIfAborted()
+    const result = await actions.part(grant.token, offset, file.slice(offset, offset + size))
+    if (result.token !== grant.token || result.received <= offset || result.received > file.size) throw Error('Unexpected upload offset')
+    offset = result.received
+    actions.progress?.(offset, file.size)
+  }
+  actions.signal?.throwIfAborted()
+  return actions.complete({token:grant.token})
 }
 
 export async function uploadFile<T>(file: File, actions: {
@@ -83,6 +121,8 @@ export const paths = {
   completeAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/uploads/complete',
   thumbnailAttachment: (id: number) => '/attachments/' + identifier(id, 1) + '/thumbnail',
   previewAttachment: (id: number) => '/attachments/' + identifier(id, 1) + '/preview',
+  resumeAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/uploads/resume',
+  appendAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/uploads/part',
 } as const
 
 export const api = {
@@ -113,4 +153,6 @@ export const api = {
   completeAttachment: (id: number, body: { "token": string }) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.completeAttachment(id), body),
   thumbnailAttachment: (id: number) => send<Blob>('GET', paths.thumbnailAttachment(id), undefined, true),
   previewAttachment: (id: number) => send<Blob>('GET', paths.previewAttachment(id), undefined, true),
+  resumeAttachment: (id: number, body: { "filename": string; "byte_size": number; "hashes": string }) => send<{ "token": string; "received": number; "expires": number }>('POST', paths.resumeAttachment(id), body),
+  appendAttachment: (id: number, token: string, offset: number, body: Blob) => send<{ "token": string; "received": number; "expires": number }>('POST', paths.appendAttachment(id), body, false, {token, offset}),
 } as const

@@ -94,7 +94,7 @@ test "enqueue failures roll back the comment and all unread state" {
 }
 
 test "failed jobs retry then discard without blocking another queue" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, DatabaseStorage } {
         migrate()?
         web_schema()?
         let id = enqueue(JobSpec { worker:"bad",max_attempts:2 },100)?

@@ -80,6 +80,10 @@ test "revoked readers lose even cached image variants and upload grants" {
         let png = image.png_encode(img)?
         let req = http.TestReq.new(.Post,"/rooms/1/attachments").header("Cookie",ada).header("X-CSRF-Token",csrf_token(cookie_value(ada,"rain_session"),""))
         assert http.call_req(req.header("Content-Type","application/octet-stream").header("X-Rain-Filename","blue.png").body_bytes(png.view_of())).status == 201
+        assert as_user(max,.Get,"/attachments/1/thumbnail").status == 202
+        assert sql"SELECT count(*) FROM rain_variants".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM rain_jobs WHERE queue='images'".scalar<i64>()? == 1
+        assert run_one("images",job_clock())?.completed
         assert as_user(max,.Get,"/attachments/1/thumbnail").status == 200
         assert as_user(max,.Get,"/attachments/1/preview").status == 200
         assert as_user(max,.Get,"/attachments/1/thumbnail").status == 200
@@ -90,5 +94,37 @@ test "revoked readers lose even cached image variants and upload grants" {
         assert as_user(max,.Post,"/rooms/1/uploads","{}").status == 403
         assert as_user(max,.Post,"/rooms/1/uploads/complete","{}").status == 403
         assert as_user(ada,.Get,"/attachments/1/thumbnail").status == 200
+    }
+}
+
+test "multipart completion rechecks membership and rolls back the cursor with the message" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        assert as_user(ada,.Post,"/rooms",r#"{"name":"Plans","visibility":"closed","user_ids":[2]}"#).status == 201
+        let start = "/rooms/1/uploads/resume"
+        let end = "/rooms/1/uploads/complete"
+        let input = MultipartRequest { filename:"plan.txt",byte_size:3,hashes:std.enc.hex_32(std.crypto.sha256("abc")) }
+        let grant = as_user(max,.Post,start,std.json.encode(input))
+        assert grant.status == 200
+        let cursor = std.json.decode<UploadCursor>(grant.body_text()?)?
+        let receipt = std.json.encode(UploadReceipt { token:cursor.token.clone() })
+        assert as_user(max,.Post,end,receipt).status == 422
+        let req = http.TestReq.new(.Post,"/rooms/1/uploads/part").header("Cookie",max).header("X-CSRF-Token",csrf_token(cookie_value(max,"rain_session"),""))
+        assert http.call_req(req.header("Content-Type","application/octet-stream").header("X-Rain-Upload",cursor.token).header("Upload-Offset","0").body_bytes([97u8,98u8,99u8])).status == 200
+        assert as_user(ada,.Post,end,receipt).status == 422
+        sql.exec_script("CREATE TRIGGER stop_publish BEFORE INSERT ON rain_jobs BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        assert as_user(max,.Post,end,receipt).status >= 400
+        sql.exec_script("DROP TRIGGER stop_publish")?
+        assert list_messages()?.is_empty()
+        assert storage_report(job_clock())?.awaiting_completion == 1
+        assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed","user_ids":[]}"#).status == 200
+        assert as_user(max,.Post,end,receipt).status == 403
+        assert as_user(max,.Post,start,std.json.encode(input)).status == 403
+        sql.exec_script("UPDATE rain_streams SET expires=0")?
+        assert verify_upload("messages",2,1,cursor.token)?.is_none()
+        assert storage_report(job_clock())?.expired == 1
     }
 }

@@ -121,7 +121,7 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 <div id="feed" role="log" aria-live="polite">"#####)
     html.push(v_feed.html)
     html.push(r#####"</div>
-<div><p id="notice" role="status"></p>"#####)
+<div><p id="notice" role="status"></p><button id="pauseFile" hidden>Pause upload</button>"#####)
     html.push(v_compose.html)
     html.push(r#####"</div></section></main>
 <dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
@@ -134,7 +134,7 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 <form id="searchForm" role="search"><input type="search" id="query" aria-label="Search messages and files" placeholder="Search messages and files" maxlength="200" required autocomplete="off"><button>Search</button><button type="button" popovertarget="finder" aria-label="Close search">×</button></form>
 <div class="group"><strong id="resultTitle" role="status"></strong><button hidden id="erase">Clear</button></div>
 <div id="results"></div></div>
-<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 2 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
+<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 32 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
 "#####)
     Markup { html }
 }
@@ -259,7 +259,7 @@ document.addEventListener('keydown',e=>{
 })
 function chooseFile(file){
   if(!file||!room||box.disabled||sending||selectedRoom?.id!==room)return
-  if(!file.size||file.size>2097152){warn(Error('Choose a non-empty file up to 2 MiB.'));return}
+  if(!file.size||file.size>33554432){warn(Error('Choose a non-empty file up to 32 MiB.'));return}
   pendingFile={file,to:room}
   $('#filename').textContent=file.name+' · '+file.size+' bytes'
   $('#target').textContent='Share with '+selectedRoom.name
@@ -277,12 +277,46 @@ $('#sendFile').onclick=async()=>{
   sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
   try{
     const base='/rooms/'+to
-    await Rain.upload(file,{begin:base+'/uploads',complete:base+'/uploads/complete',relay:base+'/attachments'})
+    const complete=base+'/uploads/complete'
+    if(file.size>524288){
+      const controller=new AbortController(),pause=$('#pauseFile')
+      pause.hidden=false
+      pause.onclick=()=>controller.abort()
+      const progress=(sent,total)=>{
+        pause.hidden=sent===total
+        $('#notice').textContent=sent===total?'Finishing upload…':'Uploading · '+Math.floor(100*sent/total)+'%'
+      }
+      try{
+        await Rain.multipart(file,{resume:base+'/uploads/resume',part:base+'/uploads/part',complete,progress,signal:controller.signal})
+      }catch(e){
+        if(controller.signal.aborted||e instanceof TypeError)throw Error('Upload interrupted. Select the same file here within 24 hours to resume.')
+        throw e
+      }finally{pause.hidden=true;pause.onclick=null}
+    }else await Rain.upload(file,{begin:base+'/uploads',complete,relay:base+'/attachments'})
+    $('#notice').textContent=''
     last='';await refresh()
   }catch(e){warn(e)}finally{sending=false}
 }
 
-feed.addEventListener('error',e=>{if(e.target.matches?.('.picture img'))e.target.closest('.picture').hidden=true},true)
+feed.addEventListener('error',async e=>{
+  const img=e.target
+  if(!img.matches?.('.picture img'))return
+  const link=img.closest('.picture')
+  link.hidden=true
+  for(let attempt=0;attempt<15&&img.isConnected;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,Math.min(5000,500*2**attempt)))
+    if(!img.isConnected)return
+    try{
+      const result=await fetch(img.src,{cache:'no-store'})
+      if(result.status===202)continue
+      if(result.status===200&&result.headers.get('content-type')?.startsWith('image/png')){
+        img.src=img.src
+        link.hidden=false
+      }
+      break
+    }catch{break}
+  }
+},true)
 $('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return
@@ -555,6 +589,8 @@ priv enum WebRoute {
     Op_completeAttachment(i64),
     Op_thumbnailAttachment(i64),
     Op_previewAttachment(i64),
+    Op_resumeAttachment(i64),
+    Op_appendAttachment(i64),
 }
 
 priv fn typed_route(req: http.Request) -> Option<WebRoute> {
@@ -661,6 +697,16 @@ priv fn typed_route(req: http.Request) -> Option<WebRoute> {
         if id <= 0 { return .None }
         return .Some(.Op_previewAttachment(id))
     }
+    if req.method() == .Post && path == "/rooms/{id}/uploads/resume" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_resumeAttachment(id))
+    }
+    if req.method() == .Post && path == "/rooms/{id}/uploads/part" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_appendAttachment(id))
+    }
     .None
 }
 
@@ -678,6 +724,8 @@ priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_endpoint(http.post_route("/rooms/{id}/uploads/complete").with_max_body(65536),1000025)?
     b.add_endpoint(http.get_route("/attachments/{id}/thumbnail").with_max_body(65536),1000026)?
     b.add_endpoint(http.get_route("/attachments/{id}/preview").with_max_body(65536),1000027)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/resume").with_max_body(65536),1000028)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/part").with_max_body(PART_BYTES),1000029)?
 }
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
@@ -2635,6 +2683,9 @@ priv fn web_contract() -> str { r#####"{
               }
             }
           },
+          "202": {
+            "description": "Image processing queued. Retry after one second."
+          },
           "401": {
             "description": "Sign in required"
           },
@@ -2676,6 +2727,9 @@ priv fn web_contract() -> str { r#####"{
               }
             }
           },
+          "202": {
+            "description": "Image processing queued. Retry after one second."
+          },
           "401": {
             "description": "Sign in required"
           },
@@ -2690,8 +2744,190 @@ priv fn web_contract() -> str { r#####"{
           }
         }
       }
+    },
+    "/rooms/{id}/uploads/resume": {
+      "post": {
+        "operationId": "resumeAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "filename": {
+                    "type": "string"
+                  },
+                  "byte_size": {
+                    "type": "integer"
+                  },
+                  "hashes": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "filename",
+                  "byte_size",
+                  "hashes"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed offset and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "received": {
+                      "type": "integer"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "received",
+                    "expires"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/uploads/part": {
+      "post": {
+        "operationId": "appendAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Rain-Upload",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Upload-Offset",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed offset and expiry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "received": {
+                      "type": "integer"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "received",
+                    "expires"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "409": {
+            "description": "Invalid offset, digest or grant"
+          },
+          "413": {
+            "description": "Part exceeds 512 KiB"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        },
+        "x-rain-part": true
+      }
     }
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "e82bdbfce4fb02caad43e173bd37c4e4a12a0850aaf908aa11d914ec67a3f330"
+priv const VIEW_VERSION: str = "6a2e8a1b13f1af70d9e3943ede0f0ba92fdff6880401852e39f35ddf7a601d65"

@@ -111,6 +111,7 @@ pub layer S3Storage(config: S3Config): Storage needs { std.sys.Clock, http.Clien
 priv fn storage_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_objects(space TEXT NOT NULL,record_id INTEGER NOT NULL,driver TEXT NOT NULL,object_key TEXT UNIQUE NOT NULL,PRIMARY KEY(space,record_id)); CREATE TABLE IF NOT EXISTS rain_uploads(token TEXT PRIMARY KEY,driver TEXT NOT NULL,space TEXT NOT NULL,account_id INTEGER NOT NULL,scope_id INTEGER NOT NULL,filename TEXT NOT NULL,byte_size INTEGER NOT NULL,checksum TEXT NOT NULL,expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_gc(object_key TEXT PRIMARY KEY,driver TEXT NOT NULL,due INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_gc_due ON rain_gc(driver,due)")?
     let binary = if sql.Db.dialect() is .Postgres { "BYTEA" } else { "BLOB" }
+    multipart_schema(binary)?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_variants(space TEXT NOT NULL,record_id INTEGER NOT NULL,checksum TEXT NOT NULL,variant TEXT NOT NULL,payload $binary NOT NULL,PRIMARY KEY(space,record_id,variant))")?
 }
 
@@ -147,7 +148,7 @@ pub fn begin_upload(space: str, account: i64, scope: i64, input: UploadRequest) 
 
 pub struct PendingFile {
     pub filename: str, priv source: StorageSource, priv size: i64, priv checksum: str,
-    priv driver: str, priv token: str = "",
+    priv driver: str, priv token: str = "", priv hashes: str = "",
 }
 
 pub fn prepare_file(name: str, bytes: [u8]) -> PendingFile needs { sql.Db, Storage, std.sys.Random, std.sys.Clock } fails { sql.Error } {
@@ -168,6 +169,10 @@ pub fn verify_upload(space: str, account: i64, scope: i64, token: str) -> Option
 {
     let now = job_clock()
     let driver = Storage.driver()
+    if stream_ticket(space,account,scope,token)? is .Some(t) {
+        if t.received != t.byte_size { return .None }
+        return .Some(PendingFile { filename:t.filename.clone(),source:StorageSource {},size:t.byte_size,checksum:std.enc.hex_32(std.crypto.sha256(t.hashes)),driver,token:token.clone(),hashes:t.hashes.clone() })
+    }
     let .Some(ticket) = sql"SELECT filename,byte_size,checksum FROM rain_uploads WHERE token=$token AND driver=$driver AND account_id=$account AND space=$space AND scope_id=$scope AND expires>$now".query_opt<Ticket>()? else { return .None }
     let bytes = Storage.fetch("rain/incoming/$token") ?? return .None
     if bytes.len().to_i64() != ticket.byte_size || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != ticket.checksum { return .None }
@@ -182,7 +187,7 @@ pub fn attach(space: str, id: i64, file: PendingFile) needs { sql.Db, std.sys.Cl
     if space.is_empty() || id <= 0 { fail sql.Error.Usage }
     let token = file.token.clone()
     let now = job_clock()
-    if !token.is_empty() && sql"DELETE FROM rain_uploads WHERE token=$token AND space=$space AND expires>$now".exec()? != 1 { fail sql.Error.Usage }
+    if !file.hashes.is_empty() { publish_parts(space,id,file,now)? } else if !token.is_empty() && sql"DELETE FROM rain_uploads WHERE token=$token AND space=$space AND expires>$now".exec()? != 1 { fail sql.Error.Usage }
     let key = file.source.key.clone()
     let driver = file.driver.clone()
     if !key.is_empty() {
@@ -190,12 +195,14 @@ pub fn attach(space: str, id: i64, file: PendingFile) needs { sql.Db, std.sys.Cl
         let _ = sql"INSERT INTO rain_objects(space,record_id,driver,object_key) VALUES($space,$id,$driver,$key)".exec()?
     }
     let _ = sql.exec("INSERT INTO rain_files(space,record_id,filename,byte_size,checksum,payload) VALUES(?,?,?,?,?,?)",[sql.text(space),sql.int(id),sql.text(file.filename),sql.int(file.size),sql.text(file.checksum),sql.bytes(file.source.payload.view_of())])?
+    if image_name(file.filename) { queue_variants(space,id,file.checksum,now)? }
 }
 
 @derive(sql.Row)
 priv struct ExternalObject { object_key: str, driver: str }
 
 priv fn source_bytes(space: str, id: i64, file: StoredFile) -> Vec<u8> needs { sql.Db, Storage } fails { sql.Error } {
+    if file.payload.is_empty() && sql"SELECT token,driver,hashes FROM rain_manifests WHERE space=$space AND record_id=$id".query_opt<Manifest>()? is .Some(m) { return read_parts(m,file.checksum)? }
     let bytes = if file.payload.is_empty() {
         let object = sql"SELECT object_key,driver FROM rain_objects WHERE space=$space AND record_id=$id".query_one<ExternalObject>()?
         if object.driver != Storage.driver() { fail sql.Error.Usage }
@@ -227,8 +234,20 @@ priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.C
     if args.len() == 2 && args[1] == "check" { return check_storage()? }
     let driver = Storage.driver()
     let now = job_clock()
+    if args.len() >= 2 && args[1] == "explain" {
+        let report = if args.len() == 2 { std.json.encode(storage_report(now)?) } else {
+            if args.len() != 4 { fail sql.Error.Usage }
+            let id = std.num.parse_i64(args[3]) ?? fail sql.Error.Usage
+            if id <= 0 { fail sql.Error.Usage }
+            std.json.encode(explain_file(args[2],id)?)
+        }
+        std.sys.Stdio.write_out("$report\n") ?? return 1u8
+        return 0u8
+    }
     let removed = 0i64
     if args.len() == 2 && args[1] == "prune" {
+        let _ = sql"DELETE FROM rain_parts WHERE token IN (SELECT token FROM rain_streams WHERE expires<=$now)".exec()?
+        let _ = sql"DELETE FROM rain_streams WHERE expires<=$now".exec()?
         let _ = sql"DELETE FROM rain_uploads WHERE expires<=$now".exec()?
         let expired = sql"SELECT driver,object_key FROM rain_gc WHERE driver=$driver AND due<=$now ORDER BY due LIMIT 100".query_as<ExternalObject>()?
         for item in expired {
@@ -238,8 +257,8 @@ priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.C
         }
     } else if args.len() != 1 { fail sql.Error.Usage }
     let files = sql"SELECT count(*) FROM rain_files".scalar<i64>()?
-    let remote = sql"SELECT count(*) FROM rain_objects".scalar<i64>()?
-    let pending = sql"SELECT count(*) FROM rain_uploads WHERE expires>$now".scalar<i64>()?
+    let remote = sql"SELECT (SELECT count(*) FROM rain_objects)+(SELECT count(*) FROM rain_manifests WHERE driver<>'database')".scalar<i64>()?
+    let pending = sql"SELECT (SELECT count(*) FROM rain_uploads WHERE expires>$now)+(SELECT count(*) FROM rain_streams WHERE expires>$now)".scalar<i64>()?
     let cleanup = sql"SELECT count(*) FROM rain_gc WHERE due<=$now".scalar<i64>()?
     let variants = sql"SELECT count(*) FROM rain_variants".scalar<i64>()?
     std.sys.Stdio.write_out("{\"schema_version\":1,\"driver\":\"$driver\",\"files\":$files,\"external\":$remote,\"variants\":$variants,\"pending\":$pending,\"cleanup_due\":$cleanup,\"removed\":$removed}\n") ?? return 1u8
@@ -262,17 +281,59 @@ priv fn render_variant(bytes: [u8], edge: u32) -> Vec<u8> fails { image.Error } 
     image.png_encode(resized)?
 }
 
-pub fn image_variant(space: str, id: i64, kind: Variant) -> http.Response needs { Storage, sql.Db } fails { sql.Error } {
+@derive(std.Json)
+priv struct VariantJob { space: str, id: i64, checksum: str }
+
+priv fn image_key(space: str, id: i64, checksum: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("$space/$id/$checksum"))
+}
+
+priv fn queue_variants(space: str, id: i64, checksum: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let args = std.json.encode(VariantJob { space:space.clone(),id,checksum:checksum.clone() })
+    let _ = enqueue(JobSpec { queue:"images",worker:"rain.variants",args,key:image_key(space,id,checksum) },now)?
+}
+
+priv fn image_name(filename: str) -> bool {
+    let name = std.text.lower(filename)
+    name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") || name.ends_with(".gif")
+}
+
+// Network and codec work run outside the writer lock. A stale worker cannot
+// publish after cancellation, replacement, lease loss or removal.
+priv fn process_variants(job: Job) -> bool needs { Storage, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let arg = std.json.decode<VariantJob>(job.args) ?? fail sql.Error.Usage
+    let space = arg.space.clone()
+    let id = arg.id
+    let checksum = arg.checksum.clone()
+    let worker_id = job.id
+    let attempt = job.attempt
+    if sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id AND checksum=$checksum".query_opt<StoredFile>()? is .Some(file) {
+        let raw = source_bytes(space,id,file)?
+        for edge in [240u32,800u32] {
+            let variant = "png-$edge"
+            let png = render_variant(raw.view_of(),edge) ?? []
+            let now = job_clock()
+            let _ = sql.exec("INSERT INTO rain_variants(space,record_id,checksum,variant,payload) SELECT space,record_id,checksum,?,? FROM rain_files WHERE space=? AND record_id=? AND checksum=? AND EXISTS (SELECT 1 FROM rain_jobs WHERE id=? AND attempt=? AND state='executing' AND lease_until>?) ON CONFLICT(space,record_id,variant) DO UPDATE SET checksum=excluded.checksum,payload=excluded.payload",[sql.text(variant),sql.bytes(png.view_of()),sql.text(space),sql.int(id),sql.text(checksum),sql.int(worker_id),sql.int(attempt),sql.int(now)])?
+        }
+    }
+    let at = job_clock()
+    if sql"SELECT count(*) FROM rain_jobs WHERE id=$worker_id AND lease_until>$at".scalar<i64>()? == 0 { return false }
+    finish_job(job,at,"")?
+}
+
+pub fn image_variant(space: str, id: i64, kind: Variant) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let edge = match kind { .Thumbnail => 240u32, .Preview => 800u32 }
     let variant = "png-$edge"
     let .Some(checksum) = sql"SELECT checksum FROM rain_files WHERE space=$space AND record_id=$id".scalar_opt<str>()? else { return http.Response.empty(404) }
-    let bytes = if sql"SELECT payload FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND variant=$variant".scalar_opt<Vec<u8>>()? is .Some(hit) { hit.clone() } else {
-        let file = sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id AND checksum=$checksum".query_one<StoredFile>()?
-        let raw = source_bytes(space,id,file)?
-        let png = render_variant(raw.view_of(),edge) ?? return http.Response.empty(415)
-        let _ = sql.exec("INSERT INTO rain_variants(space,record_id,checksum,variant,payload) VALUES(?,?,?,?,?) ON CONFLICT(space,record_id,variant) DO UPDATE SET checksum=excluded.checksum,payload=excluded.payload",[sql.text(space),sql.int(id),sql.text(checksum),sql.text(variant),sql.bytes(png.view_of())])?
-        png
+    let .Some(hit) = sql"SELECT payload FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND variant=$variant".scalar_opt<Vec<u8>>()? else {
+        let key = image_key(space,id,checksum)
+        let state = sql"SELECT state FROM rain_jobs WHERE queue='images' AND worker='rain.variants' AND dedup=$key ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
+        if state == "discarded" || state == "cancelled" { return http.Response.empty(503) }
+        if state.is_empty() || state == "completed" { queue_variants(space,id,checksum,job_clock())? }
+        return http.Response.empty(202).with_header("Retry-After","1").with_header("Cache-Control","private, no-store")
     }
+    if hit.is_empty() { return http.Response.empty(415) }
+    let bytes = hit.clone()
     http.Response.bytes(200,move bytes).with_content_type("image/png").with_header("Content-Security-Policy","default-src 'none'; sandbox").with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff")
 }
 
@@ -329,4 +390,226 @@ test "presigned PUT signs the exact path, content length, host and five minute l
     assert url.ends_with("&X-Amz-Signature=4110c605fb5940d1bcb28fffddd4712221395dd2f911cd531e059e08255e29da")
     assert !url.contains("testing-only")
     assert (try signed_object(config,"GET","../invalid",0,"20260102T030405Z")).is_err()
+}
+
+pub const PART_BYTES: u64 = 524288
+pub const STREAM_LIMIT: i64 = 33554432
+
+@derive(std.Json)
+pub struct MultipartRequest { pub filename: str, pub byte_size: i64, pub hashes: str }
+
+@derive(std.Json,sql.Row)
+pub struct UploadCursor { pub token: str, pub received: i64, pub expires: i64 }
+
+priv fn multipart_schema(binary: str) needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_streams(token TEXT PRIMARY KEY,driver TEXT NOT NULL,space TEXT NOT NULL,account_id INTEGER NOT NULL,scope_id INTEGER NOT NULL,filename TEXT NOT NULL,byte_size INTEGER NOT NULL,hashes TEXT NOT NULL,received INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_resume ON rain_streams(account_id,scope_id,space,expires); CREATE TABLE IF NOT EXISTS rain_parts(token TEXT NOT NULL,position_bytes INTEGER NOT NULL,object_key TEXT NOT NULL,payload $binary NOT NULL,PRIMARY KEY(token,position_bytes)); CREATE TABLE IF NOT EXISTS rain_manifests(space TEXT NOT NULL,record_id INTEGER NOT NULL,token TEXT UNIQUE NOT NULL,driver TEXT NOT NULL,hashes TEXT NOT NULL,PRIMARY KEY(space,record_id))")?
+}
+
+pub fn resume_upload(space: str, account: i64, scope: i64, input: MultipartRequest) -> Option<UploadCursor>
+    needs { sql.Db, Storage, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    let name = input.filename.clone()
+    let size = input.byte_size
+    let hashes = input.hashes.clone()
+    if account <= 0 || scope <= 0 || space.is_empty() || !valid_filename(name) || size < 1 || size > STREAM_LIMIT { return .None }
+    if hashes.len() != ((size.to_u64()-1)/PART_BYTES+1)*64 { return .None }
+    let digest = std.enc.hex_decode_vec(hashes) ?? return .None
+    if std.enc.hex_str(digest) != hashes { return .None }
+    let driver = Storage.driver()
+    let now = job_clock()
+    if sql"SELECT token,received,expires FROM rain_streams WHERE account_id=$account AND scope_id=$scope AND space=$space AND driver=$driver AND filename=$name AND byte_size=$size AND hashes=$hashes AND expires>$now ORDER BY received DESC LIMIT 1".query_opt<UploadCursor>()? is .Some(cursor) { return .Some(cursor.clone()) }
+    let expires = now+86400
+    let token = nonce()?
+    let _ = sql"INSERT INTO rain_streams(token,driver,space,account_id,scope_id,filename,byte_size,hashes,expires) VALUES($token,$driver,$space,$account,$scope,$name,$size,$hashes,$expires)".exec()?
+    .Some(UploadCursor { token,received:0,expires })
+}
+
+@derive(sql.Row)
+priv struct StreamTicket { filename: str, byte_size: i64, hashes: str, received: i64, expires: i64 }
+
+priv fn stream_ticket(space: str, account: i64, scope: i64, token: str) -> Option<StreamTicket>
+    needs { sql.Db, Storage, std.sys.Clock } fails { sql.Error }
+{
+    let now = job_clock()
+    let driver = Storage.driver()
+    sql"SELECT filename,byte_size,hashes,received,expires FROM rain_streams WHERE token=$token AND driver=$driver AND account_id=$account AND scope_id=$scope AND space=$space AND expires>$now".query_opt<StreamTicket>()?
+}
+
+// Each accepted offset is immutable. The external write precedes a short compare-and-swap.
+pub fn write_part(space: str, account: i64, scope: i64, token: str, offset: i64, bytes: [u8]) -> Option<UploadCursor>
+    needs { sql.Db, Storage, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    let .Some(t) = stream_ticket(space,account,scope,token)? else { return .None }
+    if offset < 0 || offset > t.received || offset.to_u64()%PART_BYTES != 0 || bytes.len == 0 || bytes.len > PART_BYTES { return .None }
+    let end = offset+bytes.len.to_i64()
+    if end > t.byte_size || (end != t.byte_size && bytes.len != PART_BYTES) { return .None }
+    let start = offset.to_u64()/PART_BYTES*64
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != t.hashes[start..start+64] { return .None }
+    if offset < t.received { return .Some(UploadCursor { token:token.clone(),received:t.received,expires:t.expires }) }
+    let key = "rain/files/${nonce()?}"
+    let driver = Storage.driver()
+    if driver != "database" { track_object(key,t.expires+3600)? }
+    let source = Storage.write(key,bytes)?
+    if (driver == "database" && !source.key.is_empty()) || (driver != "database" && source.key != key) { fail sql.Error.Usage }
+    let now = job_clock()
+    let accepted = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let changed = sql"UPDATE rain_streams SET received=$end WHERE token=$token AND received=$offset AND expires>$now".exec()?
+            if changed == 1 {
+                let _ = sql.exec("INSERT INTO rain_parts(token,position_bytes,object_key,payload) VALUES(?,?,?,?)",[sql.text(token),sql.int(offset),sql.text(source.key),sql.bytes(source.payload.view_of())])?
+            }
+            changed == 1
+        }
+    })?
+    if !accepted { return .None }
+    .Some(UploadCursor { token:token.clone(),received:end,expires:t.expires })
+}
+
+pub fn upload_part(space: str, account: i64, scope: i64, req: http.Request) -> http.Response
+    needs { sql.Db, Storage, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    if (req.header("content-type") ?? "") != "application/octet-stream" { return http.Response.empty(415) }
+    let token = req.header("x-rain-upload") ?? return http.Response.empty(422)
+    let offset = std.num.parse_i64(req.header("upload-offset") ?? "") ?? return http.Response.empty(422)
+    let result = write_part(space,account,scope,token,offset,req.body_bytes())? ?? return http.Response.error_json(409,"part","Resume the upload and check the part checksum")
+    http.Response.json(200,result)
+}
+
+priv fn publish_parts(space: str, id: i64, file: PendingFile, now: i64) needs { sql.Db } fails { sql.Error } {
+    let token = file.token.clone()
+    let driver = file.driver.clone()
+    let hashes = file.hashes.clone()
+    if sql"DELETE FROM rain_streams WHERE space=$space AND token=$token AND expires>$now AND received=byte_size".exec()? != 1 { fail sql.Error.Usage }
+    if driver != "database" {
+        let n = sql"DELETE FROM rain_gc WHERE driver=$driver AND due>$now AND object_key IN (SELECT object_key FROM rain_parts WHERE token=$token)".exec()?
+        if n != hashes.len().to_i64()/64 { fail sql.Error.Usage }
+    }
+    let _ = sql"INSERT INTO rain_manifests(space,record_id,token,driver,hashes) VALUES($space,$id,$token,$driver,$hashes)".exec()?
+}
+
+priv fn discard_parts(space: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT token FROM rain_manifests WHERE space=$space AND record_id=$id".scalar_opt<str>()? is .Some(token) {
+        let _ = sql"INSERT INTO rain_gc(object_key,driver,due) SELECT p.object_key,m.driver,0 FROM rain_parts p JOIN rain_manifests m ON m.token=p.token WHERE p.token=$token AND p.object_key<>''".exec()?
+        let _ = sql"DELETE FROM rain_parts WHERE token=$token".exec()?
+        let _ = sql"DELETE FROM rain_manifests WHERE token=$token".exec()?
+    }
+}
+
+@derive(sql.Row)
+priv struct Manifest { token: str, driver: str, hashes: str }
+
+@derive(sql.Row)
+priv struct StoredPart { object_key: str, payload: Vec<u8> }
+
+priv fn read_parts(m: Manifest, checksum: str) -> Vec<u8> needs { sql.Db, Storage } fails { sql.Error } {
+    if m.driver != "database" && m.driver != Storage.driver() { fail sql.Error.Usage }
+    if std.enc.hex_32(std.crypto.sha256(m.hashes)) != checksum { fail sql.Error.Internal }
+    let token = m.token.clone()
+    let bytes: Vec<u8> = []
+    for i in 0..m.hashes.len()/64 {
+        let pos = (i*PART_BYTES).to_i64()
+        let part = sql"SELECT object_key,payload FROM rain_parts WHERE token=$token AND position_bytes=$pos".query_one<StoredPart>()?
+        let chunk = if m.driver == "database" { part.payload.clone() } else { Storage.fetch(part.object_key)? }
+        if chunk.len() > PART_BYTES || std.enc.hex_32(std.crypto.sha256(chunk.view_of())) != m.hashes[i*64..i*64+64] { fail sql.Error.Internal }
+        bytes.push_bytes(chunk.view_of())
+    }
+    bytes
+}
+
+@derive(std.Json,sql.Row)
+priv struct StreamProgress { driver: str, received: i64, byte_size: i64, expires: i64 }
+
+@derive(std.Json,sql.Row)
+priv struct ImageWork { id: i64, state: str, attempt: i64, run_at: i64, lease_until: i64 }
+
+@derive(std.Json)
+priv struct StorageReport {
+    schema_version: i64 = 1, at: i64, worker_seen_at: i64, incomplete: i64, awaiting_completion: i64,
+    expired: i64, streams: Vec<StreamProgress>, images: Vec<ImageWork>, next: str,
+}
+
+priv fn storage_report(now: i64) -> StorageReport needs { sql.Db } fails { sql.Error } {
+    let streams = sql"SELECT driver,received,byte_size,expires FROM rain_streams ORDER BY expires LIMIT 30".query_as<StreamProgress>()?
+    let incomplete = sql"SELECT count(*) FROM rain_streams WHERE received<byte_size AND expires>$now".scalar<i64>()?
+    let awaiting = sql"SELECT count(*) FROM rain_streams WHERE received=byte_size AND expires>$now".scalar<i64>()?
+    let expired = sql"SELECT count(*) FROM rain_streams WHERE expires<=$now".scalar<i64>()?
+    let jobs = sql"SELECT id,state,attempt,run_at,lease_until FROM rain_jobs WHERE worker='rain.variants' AND state NOT IN ('completed','cancelled') ORDER BY run_at,id LIMIT 30".query_as<ImageWork>()?
+    let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers WHERE queue IN ('','images')".scalar<i64>()?
+    let next = if !jobs.is_empty() && (seen == 0 || seen < now-30) { "rain jobs health images" }
+        else if !jobs.is_empty() { "rain jobs list images" }
+        else if expired > 0 { "Review expired streams before rain storage prune" }
+        else if incomplete+awaiting > 0 { "Resume with the same file, account and scope" }
+        else { "No outstanding multipart or image work" }
+    StorageReport { at:now,worker_seen_at:seen,incomplete,awaiting_completion:awaiting,expired,streams,images:jobs,next }
+}
+
+@derive(std.Json)
+priv struct FileReport {
+    schema_version: i64 = 1, id: i64, byte_size: i64, parts: i64, ready: i64, unsupported: i64,
+    job: Vec<ImageWork>, next: str,
+}
+
+priv fn explain_file(space: str, id: i64) -> FileReport needs { sql.Db } fails { sql.Error } {
+    let size = sql"SELECT byte_size FROM rain_files WHERE space=$space AND record_id=$id".scalar_opt<i64>()? ?? 0
+    let checksum = sql"SELECT checksum FROM rain_files WHERE space=$space AND record_id=$id".scalar_opt<str>()? ?? ""
+    let key = image_key(space,id,checksum)
+    let job = sql"SELECT id,state,attempt,run_at,lease_until FROM rain_jobs WHERE worker='rain.variants' AND dedup=$key ORDER BY id DESC LIMIT 1".query_as<ImageWork>()?
+    let parts = sql"SELECT count(*) FROM rain_parts p JOIN rain_manifests m ON m.token=p.token WHERE m.space=$space AND m.record_id=$id".scalar<i64>()?
+    let ready = sql"SELECT count(*) FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND length(payload)>0".scalar<i64>()?
+    let unsupported = sql"SELECT count(*) FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND length(payload)=0".scalar<i64>()?
+    let next = if size == 0 { "No published file. Check rain storage explain" }
+        else if unsupported > 0 { "Unsupported image or decoder limit. Use the original" }
+        else if ready == 2 { "Both previews cached. Check application read policy" }
+        else if job.is_empty() { "No image job found. Check the file type and attachment policy" }
+        else { "Check rain jobs list images and rain jobs health images" }
+    FileReport { id,byte_size:size,parts,ready,unsupported,job,next }
+}
+
+test "multipart publication moves external reservations and rejects damaged parts and replay" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, FixtureStorage } {
+        content_schema()?
+        job_schema()?
+        let input = MultipartRequest { filename:"private.txt",byte_size:3,hashes:std.enc.hex_32(std.crypto.sha256("abc")) }
+        let .Some(grant) = resume_upload("post",1,7,input)? else { fail sql.Error.Internal }
+        let token = grant.token.clone()
+        assert verify_upload("post",1,7,token)?.is_none()
+        assert write_part("post",1,8,token,0,"abc")?.is_none()
+        assert write_part("post",2,7,token,0,"abc")?.is_none()
+        assert write_part("post",1,7,token,1,"bc")?.is_none()
+        assert write_part("post",1,7,token,0,"ab")?.is_none()
+        assert write_part("post",1,7,token,0,"abd")?.is_none()
+        assert write_part("post",1,7,token,0,"abc")?.is_some()
+        assert write_part("post",1,7,token,0,"abc")?.is_some()
+        let .Some(cursor) = resume_upload("post",1,7,input)? else { fail sql.Error.Internal }
+        assert cursor.token == token && cursor.received == 3
+        let report = std.json.encode(storage_report(job_clock())?)
+        assert !report.contains(token) && !report.contains(input.filename) && !report.contains(input.hashes)
+        assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 1
+        let .Some(file) = verify_upload("post",1,7,token)? else { fail sql.Error.Internal }
+        attach("post",1,file)?
+        assert verify_upload("post",1,7,token)?.is_none()
+        assert (try attach("post",2,file)).is_err()
+        assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 0
+        assert download("post",1)?.status == 200
+        detach("post",1)?
+        assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM rain_parts".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM rain_manifests".scalar<i64>()? == 0
+    }
+}
+
+test "image worker tolerates detachment and marks invalid images without retrying" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage } {
+        content_schema()?
+        job_schema()?
+        let file = prepare_file("bad.png","abc")?
+        attach("post",1,file)?
+        detach("post",1)?
+        assert run_one("images",job_clock())?.completed
+        assert sql"SELECT count(*) FROM rain_variants".scalar<i64>()? == 0
+        attach("post",2,file)?
+        assert run_one("images",job_clock())?.completed
+        assert image_variant("post",2,.Thumbnail)?.status == 415
+        assert explain_file("post",2)?.unsupported == 2
+    }
 }

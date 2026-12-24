@@ -79,7 +79,7 @@ document.addEventListener('keydown',e=>{
 })
 function chooseFile(file){
   if(!file||!room||box.disabled||sending||selectedRoom?.id!==room)return
-  if(!file.size||file.size>2097152){warn(Error('Choose a non-empty file up to 2 MiB.'));return}
+  if(!file.size||file.size>33554432){warn(Error('Choose a non-empty file up to 32 MiB.'));return}
   pendingFile={file,to:room}
   $('#filename').textContent=file.name+' · '+file.size+' bytes'
   $('#target').textContent='Share with '+selectedRoom.name
@@ -97,12 +97,46 @@ $('#sendFile').onclick=async()=>{
   sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
   try{
     const base='/rooms/'+to
-    await Rain.upload(file,{begin:base+'/uploads',complete:base+'/uploads/complete',relay:base+'/attachments'})
+    const complete=base+'/uploads/complete'
+    if(file.size>524288){
+      const controller=new AbortController(),pause=$('#pauseFile')
+      pause.hidden=false
+      pause.onclick=()=>controller.abort()
+      const progress=(sent,total)=>{
+        pause.hidden=sent===total
+        $('#notice').textContent=sent===total?'Finishing upload…':'Uploading · '+Math.floor(100*sent/total)+'%'
+      }
+      try{
+        await Rain.multipart(file,{resume:base+'/uploads/resume',part:base+'/uploads/part',complete,progress,signal:controller.signal})
+      }catch(e){
+        if(controller.signal.aborted||e instanceof TypeError)throw Error('Upload interrupted. Select the same file here within 24 hours to resume.')
+        throw e
+      }finally{pause.hidden=true;pause.onclick=null}
+    }else await Rain.upload(file,{begin:base+'/uploads',complete,relay:base+'/attachments'})
+    $('#notice').textContent=''
     last='';await refresh()
   }catch(e){warn(e)}finally{sending=false}
 }
 
-feed.addEventListener('error',e=>{if(e.target.matches?.('.picture img'))e.target.closest('.picture').hidden=true},true)
+feed.addEventListener('error',async e=>{
+  const img=e.target
+  if(!img.matches?.('.picture img'))return
+  const link=img.closest('.picture')
+  link.hidden=true
+  for(let attempt=0;attempt<15&&img.isConnected;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,Math.min(5000,500*2**attempt)))
+    if(!img.isConnected)return
+    try{
+      const result=await fetch(img.src,{cache:'no-store'})
+      if(result.status===202)continue
+      if(result.status===200&&result.headers.get('content-type')?.startsWith('image/png')){
+        img.src=img.src
+        link.hidden=false
+      }
+      break
+    }catch{break}
+  }
+},true)
 $('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return

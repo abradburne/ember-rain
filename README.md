@@ -61,9 +61,9 @@ Rain's layout owns the persistent browser controller. Page visits preserve socke
 
 ## Jobs and deployment
 
-`rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat`. Each message commits unread state and a chat job with the message ID in one transaction. The worker advances conversation activity monotonically. Directs reorder on the next directory fetch after processing. During worker downtime the order can lag while messages and unread counts remain available. Hourly maintenance removes expired session, revocation and flash rows and completed or cancelled jobs older than seven days.
+`rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat` and `rain jobs run images`. Each message commits unread state and a chat job with the message ID in one transaction. The worker advances conversation activity monotonically. Directs reorder on the next directory fetch after processing. During worker downtime the order can lag while messages and unread counts remain available. Hourly maintenance removes expired session, revocation and flash rows and completed or cancelled jobs older than seven days.
 
-Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat` and `./rain-app jobs health maintenance`. Keep registration behind an access gate.
+Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat`, `./rain-app jobs health images` and `./rain-app jobs health maintenance`. Keep registration behind an access gate.
 
 ## Database and release checks
 
@@ -75,13 +75,17 @@ Use `rain deploy --check` for the checked-in Linux templates and `rain release` 
 
 Use **+** in the composer, drop a file onto the timeline or paste a file. Confirm the destination and filename before sending. One file creates one message. A draft in the text box stays separate. By default the message transaction saves the file in SQLite or PostgreSQL. With S3 it saves a reference to a verified private object. Existing conversations are indexed when you run `rain migrate`, even if `rain status` shows zero pending model migrations.
 
+Files over 512 KiB and up to 32 MiB use resumable parts. Choose **Pause upload** or reload, then select the same file in the same conversation within 24 hours. Ember resumes from the last confirmed part. If the connection drops while finishing, check the timeline first. Image messages keep their download link while the images queue generates both previews. Run `rain storage explain` for partial uploads and `rain storage explain messages 42` for a specific message.
+
 Use **Search chats** or Cmd/Ctrl+K. Results include messages and filenames across your current rooms and directs. Selecting a result opens its conversation and highlights it when it is in the most recent 100 messages. Older matches remain readable in search. Use Clear to remove recent queries. File selection and search need JavaScript. The server renders download links for authenticated members, including without JavaScript.
 
 | Route | Contract |
 | --- | --- |
 | POST /rooms/{id}/uploads | Request an upload with filename, byte_size and lowercase hex SHA-256 checksum. An empty URL selects the relay. |
-| POST /rooms/{id}/uploads/complete | Exchange the token for one message after a direct PUT. |
-| GET /attachments/{id}/thumbnail or /preview | Request a private PNG at up to 240 or 800 pixels on the long edge. |
+| POST /rooms/{id}/uploads/resume | Send filename, byte_size and ordered SHA-256 part hashes. Receive token, received and expires. |
+| POST /rooms/{id}/uploads/part | Send up to 512 KiB with X-Rain-Upload and Upload-Offset. A verified retry returns the confirmed cursor. |
+| POST /rooms/{id}/uploads/complete | Exchange the token for one message after a direct PUT or all parts. |
+| GET /attachments/{id}/thumbnail or /preview | Request a private PNG at up to 240 or 800 pixels on the long edge. HTTP 202 while pending. |
 | POST /rooms/{id}/attachments | Send 1 byte through 2 MiB as application/octet-stream. X-Rain-Filename is a percent-encoded UTF-8 basename. Returns a message. |
 | GET /attachments/{id} | Use the message ID. The server checks current membership before returning a binary download. |
 | POST /searches | Send `{"query":"project notes"}`. Returns up to 100 newest visible matches. Positive byte_size identifies files. |
@@ -93,9 +97,14 @@ The composer uses the [Rain storage contract](https://github.com/abradburne/rain
 Use the generated client with a signed-in session on a secure origin or localhost.
 
 ```ts
-import { api, uploadFile } from "./rain_client"
+import { api, multipart, uploadFile } from "./rain_client"
 
 export function sendFile(room: number, file: File) {
+  if (file.size > 524288) return multipart(file, {
+    resume: body => api.resumeAttachment(room, body),
+    part: (token, offset, body) => api.appendAttachment(room, token, offset, body),
+    complete: body => api.completeAttachment(room, body)
+  })
   return uploadFile(file, {
     begin: body => api.beginAttachment(room, body),
     complete: body => api.completeAttachment(room, body),

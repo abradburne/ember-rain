@@ -58,6 +58,7 @@ priv fn change_activity(user: Principal, req: http.Request, id: i64, read: bool)
 }
 
 priv fn web_before(req: http.Request) -> Option<http.Response> {
+    if typed_route(req) is .Some(.Op_appendAttachment(_)) { return .None }
     if typed_route(req) is .Some(.Op_uploadAttachment(_)) { return .None }
     if form_request(req) && (req.route_id() == 900001 || req.route_id() == 900002 || req.route_id() == 900003 || typed_route(req) == .Some(.Op_create_messages)) { return .None }
     if !req.body_bytes().is_empty() && (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" {
@@ -151,6 +152,8 @@ priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db }
     match route {
         .Op_listNotifications | .Op_list_rooms | .Op_list_users | .Op_create_rooms | .Op_openDirect | .Op_create_messages => true,
         .Op_uploadAttachment(id) => member(user.id,id)?,
+        .Op_resumeAttachment(id) => member(user.id,id)?,
+        .Op_appendAttachment(id) => member(user.id,id)?,
         .Op_beginAttachment(id) => member(user.id,id)?,
         .Op_completeAttachment(id) => member(user.id,id)?,
         .Op_thumbnailAttachment(id) => can_download(user.id,id)?,
@@ -332,6 +335,12 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         for id in ids { Live.notify(id) }
         return http.Response.json(200,summary(user,room)?)
     }
+    if route is .Op_resumeAttachment(id) {
+        let input = std.json.decode_bytes<MultipartRequest>(req.body_bytes()) ?? return invalid_input()
+        let cursor = resume_upload("messages",user.id,id,input)? ?? return invalid_input()
+        return http.Response.json(200,cursor)
+    }
+    if route is .Op_appendAttachment(id) { return upload_part("messages",user.id,id,req)? }
     if route is .Op_beginAttachment(id) {
         let input = std.json.decode_bytes<UploadRequest>(req.body_bytes()) ?? return invalid_input()
         let grant = begin_upload("messages",user.id,id,input)? ?? return invalid_input()

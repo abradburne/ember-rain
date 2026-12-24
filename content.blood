@@ -29,8 +29,7 @@ priv fn message_list(room: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error }
 
 priv fn file_link(id: i64, size: i64, filename: str) -> Markup {
     if size == 0 { return Markup {} }
-    let name = std.text.lower(filename)
-    let preview = if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") || name.ends_with(".gif") {
+    let preview = if image_name(filename) {
         "<a class=\"picture\" target=\"_blank\" rel=\"noopener\" href=\"/attachments/$id/preview\"><img loading=\"lazy\" alt=\"Open image preview\" src=\"/attachments/$id/thumbnail\"></a>"
     } else { "" }
     Markup { html:"$preview<a class=\"download\" href=\"/attachments/$id\" download>Download · $size bytes</a>" }

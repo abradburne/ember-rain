@@ -17,7 +17,7 @@ priv fn content_schema() needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn content_ready() -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql"SELECT count(*) FROM rain_files,rain_recent,rain_search,rain_objects,rain_variants,rain_gc,rain_uploads WHERE 1=0".scalar<i64>()?
+    let _ = sql"SELECT count(*) FROM rain_files,rain_recent,rain_search,rain_objects,rain_variants,rain_gc,rain_uploads,rain_parts,rain_streams,rain_manifests WHERE 1=0".scalar<i64>()?
     if sql.Db.dialect() is .Sqlite {
         let _ = sql"SELECT count(*) FROM rain_terms WHERE 1=0".scalar<i64>()?
     }
@@ -44,6 +44,7 @@ priv fn valid_filename(name: str) -> bool {
 }
 
 pub fn detach(space: str, id: i64) needs { sql.Db } fails { sql.Error } {
+    discard_parts(space,id)?
     let _ = sql"INSERT INTO rain_gc(object_key,driver,due) SELECT object_key,driver,0 FROM rain_objects WHERE space=$space AND record_id=$id".exec()?
     let _ = sql"DELETE FROM rain_objects WHERE space=$space AND record_id=$id".exec()?
     let _ = sql"DELETE FROM rain_variants WHERE space=$space AND record_id=$id".exec()?

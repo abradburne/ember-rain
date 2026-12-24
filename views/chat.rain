@@ -71,7 +71,7 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 <footer><label>Signed in</label><b id="identity">{@name}</b>{+logout}</footer></aside>
 <section><header><div><h2 id="title">{@title}</h2><small id="members"></small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
 <div id="feed" role="log" aria-live="polite">{+feed}</div>
-<div><p id="notice" role="status"></p>{+compose}</div></section></main>
+<div><p id="notice" role="status"></p><button id="pauseFile" hidden>Pause upload</button>{+compose}</div></section></main>
 <dialog aria-labelledby="heading"><h2 id="heading"></h2><form>
 <label id="nameField">Room name<input id="name" required maxlength="48" autocomplete="off" placeholder="e.g. Design"></label>
 <label id="kindField">Who can read this room?<select id="kind"><option value="open">Everyone · Open room</option><option value="closed">Selected people · Private room</option></select></label>
@@ -82,4 +82,4 @@ article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
 <form id="searchForm" role="search"><input type="search" id="query" aria-label="Search messages and files" placeholder="Search messages and files" maxlength="200" required autocomplete="off"><button>Search</button><button type="button" popovertarget="finder" aria-label="Close search">×</button></form>
 <div class="group"><strong id="resultTitle" role="status"></strong><button hidden id="erase">Clear</button></div>
 <div id="results"></div></div>
-<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 2 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
+<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 32 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
