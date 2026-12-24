@@ -491,23 +491,7 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let post = sql.tx_write(|mut tx: sql.Tx| -> WriteOutcome<Message> {
             provide { sql.InTx(tx.id()) } { post_message(tx,user,req,room,draft,pending)? }
         })?
-        let replayed = post is .Replayed(_)
-        let message = match post {
-            .Denied => { Trace.mark(.PolicyDenied); return forbidden() },
-            .Conflict => {
-                Trace.mark(.WriteConflict)
-                return http.Response.error_json(409,"idempotency_conflict","The key was used for different input or the original message is unavailable")
-            },
-            .Created(saved) => saved.clone(),
-            .Replayed(original) => original.clone(),
-        }
-        Trace.mark(if replayed { .WriteReplayed } else { .Committed })
-        let response = if form_request(req) {
-            if !replayed { set_flash(flash_key(req),"Message sent")? }
-            http.Response.empty(303).with_header("Location","/chat/${room.id}")
-        } else { http.Response.json(201,message) }
-        if replayed { return response.with_header("Idempotency-Replayed","true") }
-        return response
+        return write_response(req,post,"/chat/${room.id}","Message sent")
     }
     forbidden()
 }

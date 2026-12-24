@@ -6,6 +6,8 @@ priv fn replay_fixture(method: str, pattern: str, cookie: str, status: i64) -> s
         if as_user(cookie,.Post,"/directs",r#"{"user_ids":[]}"#).status != 200 { fail sql.Error.Internal }
     }
     if method == "GET" || method == "HEAD" { return "" }
+    if pattern == "/messages" && status == 303 { return "room_id=1&body=Synthetic+message" }
+    if pattern == "/messages" && status == 409 { return r#"{"room_id":1,"body":"Changed synthetic message"}"# }
     if pattern == "/messages" && status != 422 { return r#"{"room_id":1,"body":"Synthetic message"}"# }
     if pattern == "/directs" { return r#"{"user_ids":[]}"# }
     if pattern == "/searches" { return r#"{"query":"synthetic"}"# }

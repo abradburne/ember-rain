@@ -95,7 +95,9 @@ await send()
 
 Call the same `send()` again on a lost response only under the same account and within 24 hours. Each new message gets its own key. JSON clients can send one `Idempotency-Key` header with 16–128 ASCII letters, digits, underscores or hyphens. A replay returns the original message with 201 and `Idempotency-Replayed: true`. Native forms redirect with 303. The server rechecks session, CSRF and membership. A changed room or trimmed body under the same account and key, or an unavailable original result, returns 409. Never automatically retry a conflict under a fresh key.
 
-Run `rain context route create_messages` and see [Rain write receipts](https://github.com/abradburne/rain/blob/main/WRITES.md). The key is optional and applies only to text messages. Use the existing upload protocol for attachments. Housekeeping removes expired receipts in batches of 1,000 on the maintenance queue. Run `rain jobs health maintenance` to check worker coverage.
+Run `rain context route create_messages` and see [Rain write receipts](https://github.com/abradburne/rain/blob/main/WRITES.md). The key is optional and applies only to text messages. Use the existing upload protocol for attachments. Housekeeping removes expired receipts in batches of 1,000 on the maintenance queue. Run `rain jobs health maintenance` to check worker coverage. Monitor `write_cleanup_lag_seconds` in `rain doctor`.
+
+Use the request ID to inspect `write.state` with `rain explain ID`. For a lost response recovery, `rain replay ID` seeds one synthetic message, then retries against its receipt in memory. For an input conflict, Ember supplies two different valid payloads. Export the case with `rain replay ID --test retry_tests.blood`. The original key and draft remain private.
 
 For a two-listener race test, build with `rain build` and run `node bench/write-retries.mjs`. Add `--cookie` to use encrypted sessions. Add `--postgres` with PGUSER, PGPASSWORD and PGPORT configured for a disposable local PostgreSQL cluster whose test role can create databases. Each run uses a fresh database and removes it on exit. Set BENCH_CLIENTS from 2 to 128 to change the default of 32.
 

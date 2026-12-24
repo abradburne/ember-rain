@@ -3335,4 +3335,4 @@ priv fn web_contract() -> str { r#####"{
 
 priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-9P0mbTmVU40SstWhI8dMYU97WoTp826A0QxQGkD3HnE=' 'sha256-HILO1FP4x5MuyNkZ6WImAToQLcOE1T6KWnC0iw2cUKo='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "c1953c8dcacb97da30da7fb915841f1ce99f6a9735c696c433d2f01023c13488"
+priv const VIEW_VERSION: str = "fe7c0f123d10ed86444bfa0801e7d4fe81f1016e440384eb1e95a51360511c27"

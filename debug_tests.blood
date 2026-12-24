@@ -17,3 +17,34 @@ test "replay preserves CSRF rejection before enqueue" {
         assert Trace.snapshot().jobs.is_empty()
     }
 }
+
+test "synthetic JSON and form retries seed one real message and report no additional jobs" {
+    for code in [201i64,303i64] {
+        provide { WebTests } {
+            let result = replay_request(ReplayCase {method:"POST",pattern:"/messages",status:code,stages:"CsrfPassed WriteKeyed SignedIn PolicyPassed Handler Transaction WriteReplayed"})?
+            assert result.matched
+            assert Trace.snapshot().jobs.is_empty()
+            assert sql"SELECT count(*) FROM rain_jobs WHERE queue='chat'".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM rain_events".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "synthetic conflict uses two different payloads under one disposable key" {
+    provide { WebTests } {
+        let result = replay_request(ReplayCase {method:"POST",pattern:"/messages",status:409,stages:"CsrfPassed WriteKeyed SignedIn PolicyPassed Handler Transaction WriteConflict"})?
+        assert result.matched
+        assert Trace.snapshot().jobs.is_empty()
+        assert sql"SELECT count(*) FROM messages".scalar<i64>()? == 1
+        assert sql"SELECT body FROM messages".scalar<str>()? == "Synthetic message"
+    }
+}
+
+test "synthetic malformed write keys stop before policy and work" {
+    provide { WebTests } {
+        let result = replay_request(ReplayCase {method:"POST",pattern:"/messages",status:400,stages:"CsrfPassed WriteKeyInvalid"})?
+        assert result.matched
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+    }
+}

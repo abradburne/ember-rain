@@ -893,7 +893,7 @@ priv fn write_key(req: http.Request) -> Option<str> {
 @derive(Copy)
 pub struct WriteResult<T> { pub id: i64, pub value: T }
 @derive(Copy)
-pub enum WriteOutcome<T> { Created(T), Replayed(T), Conflict, Denied }
+pub enum WriteOutcome<T> { Created(T), Replayed(T), Conflict, Unavailable, Denied }
 
 @derive(sql.Row)
 priv struct WriteReceipt { signature: str, result_id: i64 }
@@ -934,8 +934,9 @@ pub fn write_once<T>(
         let won = tx.exec(sql"INSERT INTO rain_writes(token,account_id,signature,result_id,expires) VALUES($token,$account,$signature,0,$expires) ON CONFLICT(token) DO UPDATE SET signature=excluded.signature,result_id=0,expires=excluded.expires WHERE rain_writes.expires<=$now")?
         if won == 0 {
             let row = tx.query_one<WriteReceipt>(sql"SELECT signature,result_id FROM rain_writes WHERE token=$token AND account_id=$account")?
-            if row.signature != signature || row.result_id < 1 { return .Conflict }
-            let .Some(value) = reload(row.result_id)? else { return .Conflict }
+            if row.signature != signature { return .Conflict }
+            if row.result_id < 1 { return .Unavailable }
+            let .Some(value) = reload(row.result_id)? else { return .Unavailable }
             return .Replayed(value)
         }
         if won != 1 { fail sql.Error.Internal }
@@ -947,6 +948,46 @@ pub fn write_once<T>(
         if tx.exec(sql"UPDATE rain_writes SET result_id=$id WHERE token=$token AND result_id=0")? != 1 { fail sql.Error.Internal }
     }
     .Created(result.value)
+}
+
+// Only a simple server-owned path can be a native form destination. A
+// malformed destination falls back to the authorized JSON result.
+priv fn write_location(path: str) -> bool {
+    if !path.starts_with("/") || path.starts_with("//") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+/// Call after sql.tx_write returns. A completed write survives a flash
+/// failure, and a duplicate never creates a second flash or exposes why
+/// a previous result is unavailable. Native forms may redirect locally.
+pub fn write_response<T: std.Json>(req: http.Request, outcome: WriteOutcome<T>, location: str = "", message: str = "")
+    -> http.Response needs { Cookies, Trace, sql.Db, std.sys.Clock }
+{
+    let replayed = outcome is .Replayed(_)
+    if outcome is .Denied { Trace.mark(.PolicyDenied); return forbidden() }
+    if outcome is .Conflict || outcome is .Unavailable {
+        Trace.mark(if outcome is .Conflict { .WriteConflict } else { .WriteUnavailable })
+        return http.Response.error_json(409,"idempotency_conflict","The key was used for different input or the original result is unavailable")
+    }
+    Trace.mark(if replayed { .WriteReplayed } else { .Committed })
+    let response = if form_request(req) && write_location(location) {
+        if !replayed && !message.is_empty() {
+            optional_flash(flash_key(req),message)
+        }
+        http.Response.empty(303).with_header("Location",location)
+    } else {
+        match outcome {
+            .Created(value) => http.Response.json(201,value),
+            .Replayed(value) => http.Response.json(201,value),
+            _ => forbidden(),
+        }
+    }
+    if replayed { return response.with_header("Idempotency-Replayed","true") }
+    response
 }
 
 /// Run from a maintenance job. Expiry is enforced even between sweeps.
@@ -1108,8 +1149,8 @@ priv fn invalid_recovery() -> http.Response {
     http.Response.error_json(403,"recovery","Check the name and request a new recovery code")
 }
 
-// A notice is best effort. The credential transaction has already committed.
-priv fn credential_flash(key: str, message: str) needs { sql.Db, Trace, std.sys.Clock } {
+// A notice is best effort. The transaction has already committed.
+priv fn optional_flash(key: str, message: str) needs { sql.Db, Trace, std.sys.Clock } {
     set_flash(key,message) ?? return Trace.mark(.FlashSkipped)
 }
 
@@ -1138,7 +1179,7 @@ priv fn recover_account(req: http.Request, raw: str) -> http.Response
     let seed = nonce()?
     if !replace_credential(id,token,salt,digest)? { return invalid_recovery() }
     if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
-        credential_flash(fingerprint("guest/$seed"),"Password changed. Sign in again.")
+        optional_flash(fingerprint("guest/$seed"),"Password changed. Sign in again.")
     }
     let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
     guest_response(move response,seed)
@@ -1186,7 +1227,7 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
     let previous = session_key(req)
     if !previous.is_empty() { Sessions.revoke(previous)?; Live.revoke(previous) }
     if form_request(req) || (req.header("x-rain-form") ?? "") == "true" {
-        credential_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })
+        optional_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })
     }
     let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name }) }
     clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session",raw,28800)))
@@ -1248,9 +1289,12 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
 {
     if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
     Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
-    if req.method() != .Get && req.method() != .Head && write_key(req).is_none() {
-        Trace.mark(.WriteKeyInvalid)
-        return http.Response.error_json(400,"idempotency_key","Send one optional key on an enabled operation, using 16 to 128 letters, digits, underscores or hyphens")
+    if req.method() != .Get && req.method() != .Head {
+        let .Some(key) = write_key(req) else {
+            Trace.mark(.WriteKeyInvalid)
+            return http.Response.error_json(400,"idempotency_key","Send one optional key on an enabled operation, using 16 to 128 letters, digits, underscores or hyphens")
+        }
+        if !key.is_empty() { Trace.mark(.WriteKeyed) }
     }
     if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return early }
     let route = req.route_id()
@@ -1890,6 +1934,22 @@ test "session lifecycle is enforced for database and encrypted cookies" {
         exercise_access()?
         let key = std.enc.hex_decode_vec(nonce()?)?
         provide { CookieSessions(move key) } { exercise_access()? }
+    }
+}
+
+test "write cleanup uses only expired receipts and native redirects stay local" {
+    provide { WebTests } {
+        install_runtime()?
+        let _ = test_session("Writer")?
+        assert write_cleanup_lag(100)? == 0
+        let _ = sql"INSERT INTO rain_writes(token,account_id,signature,result_id,expires) VALUES('a',1,'fixture',1,50),('b',1,'fixture',2,150)".exec()?
+        assert write_cleanup_lag(49)? == 0
+        assert write_cleanup_lag(100)? == 50
+        assert !prune_writes(100)?
+        assert write_cleanup_lag(100)? == 0
+        assert write_cleanup_lag(151)? == 1
+        assert write_location("/chat/7")
+        for bad in ["","//host","/\\host","/\r\n","https://host","/ redirect"] { assert !write_location(bad) }
     }
 }
 

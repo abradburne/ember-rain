@@ -160,3 +160,21 @@ test "maintenance drains expired write receipts in bounded transactions" {
         assert run_one("maintenance",7200)?.id == 0
     }
 }
+
+test "a failed flash after a committed form write still redirects with a reusable receipt" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Writer")?
+        assert as_user(cookie,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        sql.exec_script("CREATE TRIGGER block_flash BEFORE INSERT ON rain_flash BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        let csrf = csrf_token(cookie_value(cookie,"rain_session"),"")
+        let form = "_csrf=$csrf&room_id=1&body=test&_idempotency=private-test-flash"
+        let req = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+        let first = http.call_req(req.body_text(form))
+        assert first.status == 303
+        assert Trace.snapshot().stages.contains("Committed FlashSkipped")
+        let duplicate = send_keyed(cookie,"private-test-flash",r#"{"room_id":1,"body":"test"}"#)
+        assert duplicate.status == 201 && duplicate.header("Idempotency-Replayed") == .Some("true")
+        assert sql"SELECT count(*) FROM rain_jobs WHERE queue='chat'".scalar<i64>()? == 1
+    }
+}

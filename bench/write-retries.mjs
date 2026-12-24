@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -85,6 +85,7 @@ try {
   const cli = (...args) => JSON.parse(execFileSync(binary,args,{cwd:dir,env,encoding:'utf8'}))
   assert(cli('migrate').runtime.ready)
   assert(cli('migrate').runtime.ready)
+  assert.equal(cli('doctor').write_cleanup_lag_seconds,0)
   const origins = [await start(),await start()]
   const owner = await register(origins[0],'Owner')
   const writer = await register(origins[1],'Writer')
@@ -107,8 +108,19 @@ try {
     assert.equal(sql('SELECT count(*) FROM '+table),'1',table)
   }
   assert.equal(sql("SELECT count(*) FROM rain_pending WHERE account_id=1 AND alert=1"),'1')
-  const explanation = JSON.stringify(cli('explain',again.id))
-  assert(explanation.includes('WriteReplayed') && !explanation.includes(key) && !explanation.includes(data.body))
+  const explain = (request, state) => {
+    const report = cli('explain',request.id)
+    assert.equal(report.write.state,state)
+    const text = JSON.stringify(report)
+    assert(!text.includes(key) && !text.includes(data.body) && !text.includes(writer.csrf))
+    return report
+  }
+  assert.equal(explain(batch.find(r=>!r.replayed),'committed').jobs.length,1)
+  assert.equal(explain(again,'replayed').jobs.length,0)
+  assert(cli('replay',again.id).matched)
+  assert(cli('replay',again.id,'--test','retry_tests.blood').ok)
+  const fixture = readFileSync(join(dir,'retry_tests.blood'),'utf8')
+  assert(fixture.includes('WriteReplayed') && !fixture.includes(key) && !fixture.includes(data.body))
   const other = randomUUID()
   const mixed = await race(i=>send(i,{...data,room_id:i%2+1},other))
   assert.equal(mixed.filter(r=>r.status===409).length,Math.floor(clients/2) + (mixed[0].status===409?clients%2:0))
@@ -116,7 +128,14 @@ try {
   assert.equal(mixed.filter(r=>r.status===201 && !r.replayed).length,1)
   assert.equal(sql('SELECT count(*) FROM messages'),'2')
   assert.equal(sql("SELECT count(*) FROM rain_jobs WHERE queue='chat'"),'2')
-  assert.equal((await send(0,{...data,body:'changed'})).status,409)
+  const conflict = await send(0,{...data,body:'changed'})
+  assert.equal(conflict.status,409)
+  explain(conflict,'input_conflict')
+  assert(cli('replay',conflict.id).matched)
+  const malformed = await send(1,data,'short')
+  assert.equal(malformed.status,400)
+  explain(malformed,'invalid_key')
+  assert(cli('replay',malformed.id).matched)
   const secondActor = await call(origins[1],owner,'/messages',data,key)
   assert.equal(secondActor.status,201)
   assert.equal(secondActor.replayed,null)
@@ -125,7 +144,11 @@ try {
   const blocked = await send(1)
   assert.equal(blocked.status,403)
   assert(!blocked.body.includes(data.body))
+  explain(blocked,'denied')
   assert.equal(sql('SELECT count(*) FROM messages'),'3')
+  for (let i=0;i<3;i++) assert(cli('jobs','run','chat').completed)
+  sql('UPDATE rain_writes SET expires='+ (Math.floor(Date.now()/1000)-10))
+  assert(cli('doctor').write_cleanup_lag_seconds>=10)
   console.log(JSON.stringify({ok:true,database:postgres?'postgres':'sqlite',session,listeners:2,clients,
     creations:1,replays:clients-1,conflicts:mixed.filter(r=>r.status===409).length,revoked:blocked.status}))
 } finally {

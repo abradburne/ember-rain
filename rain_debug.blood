@@ -4,7 +4,7 @@ namespace app
 @derive(Copy, std.Show)
 pub enum Step {
     OriginDenied, AmbiguousHeaders, Unmatched, Upgrade, CsrfSkipped, CsrfDenied, CsrfPassed, MiddlewareDenied,
-    WriteKeyInvalid, WriteReplayed, WriteConflict,
+    WriteKeyInvalid, WriteKeyed, WriteReplayed, WriteConflict, WriteUnavailable,
     Authentication, RateLimited, FlashSkipped, Page, Anonymous, SignedIn, PolicyDenied, PolicyPassed,
     Handler, DatabaseError, Validation, Transaction, Committed, MembershipDenied,
     UploadStart, PartAccepted, PartRejected, UploadVerified, UploadRejected, Attachment,
@@ -203,10 +203,34 @@ priv fn recovery_event(row: Event) -> bool {
 priv fn replay_block(row: Event) -> str {
     if recovery_event(row) { return "Password recovery is excluded from replay and test export" }
     if row.stages.contains("AmbiguousHeaders") { return "Duplicate security headers are excluded from synthetic replay" }
+    if row.stages.contains("WriteUnavailable") { return "Test an unavailable result in WebTests with an explicit policy or deletion fixture" }
     if row.pattern.is_empty() || row.route == 900005 || row.route == 900007 || row.route == 900008 || row.stages.contains("OriginDenied") {
         return "Replay supports matched application routes after origin checks"
     }
     ""
+}
+
+// A stage describes the observed decision. Never infer the original account,
+// operation input, receipt age or remaining retry window from request metadata.
+priv fn write_diagnostic(row: Event) -> str {
+    let s = row.stages.clone()
+    if s.contains("WriteKeyInvalid") { return "invalid_key" }
+    if s.contains("WriteReplayed") { return "replayed" }
+    if s.contains("WriteConflict") { return "input_conflict" }
+    if s.contains("WriteUnavailable") { return "result_unavailable" }
+    if !s.contains("WriteKeyed") { return "" }
+    if s.contains("Committed") { return "committed" }
+    if row.status == 401 || row.status == 403 { return "denied" }
+    if row.status == 422 { return "validation_failed" }
+    "unconfirmed"
+}
+
+// One index lookup even with a large backlog. Keep the receipt count, key,
+// result, account and timestamps private.
+priv fn write_cleanup_lag(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let oldest = sql"SELECT expires FROM rain_writes WHERE expires<=$now ORDER BY expires LIMIT 1".scalar_opt<i64>()?
+    if oldest is .Some(at) { return now-at }
+    0
 }
 
 priv fn hint(row: Event) -> str {
@@ -219,12 +243,17 @@ priv fn hint(row: Event) -> str {
     if s.contains("DatabaseError") { return "Run rain doctor and inspect transaction constraints" }
     if s.contains("Anonymous") && row.status == 401 { return "rain_web.blood Sessions.resolve: check sign-in and expiry" }
     if s.contains("WriteKeyInvalid") { return "Check rain context route for Idempotency-Key support and send a single valid key" }
-    if s.contains("WriteConflict") { return "A key was reused with changed input or its result is unavailable. Confirm intent before starting a new write" }
+    if s.contains("WriteConflict") { return "The key was used with different input. Check the original intent before starting a new write" }
+    if s.contains("WriteUnavailable") { return "The original result is unavailable under current policy. Check access and state before starting a new write" }
+    if s.contains("WriteKeyed") && s.contains("Committed") {
+        if s.contains("FlashSkipped") { return "The write committed but its flash failed. Check rain_flash and do not resubmit" }
+        return "The write committed. Check linked jobs instead of resubmitting"
+    }
     if s.contains("WriteReplayed") { return "An authorized retry returned the existing result without running the write again" }
     if s.contains("PolicyDenied") { return "web_app.blood web_allowed: check resource access and current membership" }
     if s.contains("MembershipDenied") { return "web_app.blood web_action: verify current membership" }
     if s.contains("PartRejected") || s.contains("UploadRejected") { return "Check the confirmed offset and expiry with rain storage explain" }
-    if s.contains("FlashSkipped") { return "Credential action succeeded. Check rain_flash separately and do not retry the write" }
+    if s.contains("FlashSkipped") { return "Action succeeded. Check rain_flash separately and do not retry the write" }
     if recovery_event(row) {
         if row.status == 429 { return "Wait for the next credential rate window" }
         if row.status >= 400 { return "Check sign-out, account name and code expiry privately. Never log the code or password" }
@@ -250,7 +279,9 @@ priv fn explain(row: Event) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Er
     let next = hint(row)
     let blocked = replay_block(row)
     let replayable = blocked.is_empty()
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"sql\":{\"provider\":\"$provider\",\"statements\":$queries},\"operation\":${std.json.encode(operation)},\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"replayable\":$replayable,\"replay_block\":${std.json.encode(blocked)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    let decision = write_diagnostic(row)
+    let write = if decision.is_empty() { "" } else { ",\"write\":{\"state\":\"$decision\"}" }
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"request\":${std.json.encode(row)},\"sql\":{\"provider\":\"$provider\",\"statements\":$queries},\"operation\":${std.json.encode(operation)}$write,\"source\":${std.json.encode(source)},\"checkpoints\":${std.json.encode(checkpoints)},\"jobs\":${std.json.encode(jobs)},\"events\":${std.json.encode(timeline)},\"events_may_be_truncated\":$truncated,\"replayable\":$replayable,\"replay_block\":${std.json.encode(blocked)},\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     0u8
 }
 
@@ -307,12 +338,13 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
     let lost = unserved_jobs(now) ?? -1
     let discarded = sql"SELECT count(*) FROM rain_jobs WHERE state='discarded'".scalar<i64>() ?? -1
     let cleanup = sql"SELECT count(*) FROM rain_gc WHERE due<=$now".scalar<i64>() ?? -1
+    let receipt_lag = write_cleanup_lag(now) ?? -1
     let store = session_mode()
     let session = store == "database" || (store == "cookie" && configured_session_key().is_some())
     let origin = !production || origin_host(std.sys.Env.var("RAIN_ORIGIN") ?? "").is_some()
     let listener = server_config()
-    let ok = listener && staffed && mode != "invalid" && schema && journal && cleanup >= 0 && lost == 0 && discarded == 0 && session && origin
-    let next = if !schema || !journal || lost < 0 || discarded < 0 || cleanup < 0 { "Check rain status and migration history before running rain migrate" }
+    let ok = listener && staffed && mode != "invalid" && schema && journal && cleanup >= 0 && receipt_lag >= 0 && lost == 0 && discarded == 0 && session && origin
+    let next = if !schema || !journal || lost < 0 || discarded < 0 || cleanup < 0 || receipt_lag < 0 { "Check rain status and migration history before running rain migrate" }
         else if mode == "invalid" { "Set RAIN_REGISTRATION to closed, invite or open" }
         else if !session { "Check RAIN_SESSION_STORE and RAIN_SESSION_KEY" }
         else if !listener { "Check RAIN_PORT and RAIN_HTTP_LIMIT" }
@@ -320,8 +352,9 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
         else if !staffed || lost > 0 { "Check rain jobs health and start a worker for the affected queues" }
         else if discarded > 0 { "Review rain jobs list before retrying discarded jobs" }
         else if cleanup > 0 { "Check rain storage explain and the cleanup schedule" }
+        else if receipt_lag > 0 { "Check the prune_writes maintenance schedule. Expired receipts no longer suppress a new post" }
         else { "No immediate action" }
-    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"runtime\":$runtime,\"registration\":\"$mode\",\"workers\":${std.json.encode(report)},\"single_web_process\":false,\"live_sequence\":$live,\"schema_ready\":$schema,\"journal_ready\":$journal,\"oldest\":$oldest,\"newest\":$newest,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"session_config\":$session,\"session_store\":\"$store\",\"listener_config\":$listener,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"database\":\"$database\",\"runtime\":$runtime,\"registration\":\"$mode\",\"workers\":${std.json.encode(report)},\"single_web_process\":false,\"live_sequence\":$live,\"schema_ready\":$schema,\"journal_ready\":$journal,\"oldest\":$oldest,\"newest\":$newest,\"tracing\":$recording,\"storage\":${std.json.encode(driver)},\"cleanup_due\":$cleanup,\"write_cleanup_lag_seconds\":$receipt_lag,\"session_config\":$session,\"session_store\":\"$store\",\"listener_config\":$listener,\"origin_config\":$origin,\"due_without_worker\":$lost,\"discarded\":$discarded,\"next\":${std.json.encode(next)}}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }
 }
 
@@ -329,6 +362,27 @@ priv fn doctor(production: bool) -> u8 needs { Storage, sql.Db, std.sys.Clock, s
 priv struct ReplayResult {
     schema_version: i64 = 1, isolation: str = "sqlite-memory", synthetic: bool = true,
     original: i64, actual: i64, matched: bool, status_match: bool, stage_match: bool, original_stages: str, stages: str,
+}
+
+priv fn replay_http(row: ReplayCase, method: http.Method, cookie: str, body: str) -> http.TestReq {
+    let path = row.pattern.replace("{id}","1")
+    let req = http.TestReq.new(method,path)
+    if !cookie.is_empty() { req = req.header("Cookie",cookie) }
+    let keyed = row.stages.contains("WriteKeyed")
+    if row.stages.contains("WriteKeyInvalid") { req = req.header("Idempotency-Key","short") }
+    if method != .Get && method != .Head && !row.stages.contains("CsrfDenied") {
+        let seed = fingerprint("synthetic replay")
+        if cookie.is_empty() { req = req.header("Cookie","rain_csrf=$seed") }
+        let token = csrf_token(cookie_value(cookie,"rain_session"),seed)
+        if keyed && row.status == 303 {
+            return req.header("Content-Type","application/x-www-form-urlencoded").body_text("_csrf=$token&_idempotency=synthetic-replay-key&$body")
+        }
+        req = req.header("X-CSRF-Token",token)
+        if keyed { req = req.header("Idempotency-Key","synthetic-replay-key") }
+    }
+    if body.is_empty() { return req }
+    let content = if row.stages.contains("MiddlewareDenied") { "text/plain" } else { "application/json" }
+    req.header("Content-Type",content).body_text(body)
 }
 
 // main closes the source database before providing the isolated WebTests layers.
@@ -341,19 +395,17 @@ priv fn replay_request(row: ReplayCase) -> ReplayResult needs { http.App, Trace,
     }
     let signed_in = row.stages.contains("SignedIn")
     let cookie = if signed_in { test_session("Replay")? } else { "" }
-    let body = replay_fixture(row.method,row.pattern,cookie,row.status)?
-    let path = row.pattern.replace("{id}","1")
-    let req = http.TestReq.new(method,path)
-    if signed_in { req = req.header("Cookie",cookie) }
-    if method != .Get && method != .Head && !row.stages.contains("CsrfDenied") {
-        let seed = fingerprint("synthetic replay")
-        if !signed_in { req = req.header("Cookie","rain_csrf=$seed") }
-        req = req.header("X-CSRF-Token",csrf_token(cookie_value(cookie,"rain_session"),seed))
+    // Seed a real receipt through the disposable HTTP adapter. A conflict
+    // fixture supplies two valid but distinct payloads for 201 and 409.
+    let conflict = row.stages.contains("WriteConflict")
+    let body = replay_fixture(row.method,row.pattern,cookie,if conflict { 201 } else { row.status })?
+    if row.stages.contains("WriteKeyed") && (row.stages.contains("WriteReplayed") || conflict) {
+        Trace.reset()
+        let first = http.call_req(replay_http(row,method,cookie,body))
+        if first.status < 200 || first.status >= 400 { fail sql.Error.Usage }
+        if conflict { body = replay_fixture(row.method,row.pattern,cookie,row.status)? }
     }
-    if !body.is_empty() {
-        let content = if row.stages.contains("MiddlewareDenied") { "text/plain" } else { "application/json" }
-        req = req.header("Content-Type",content).body_text(body)
-    }
+    let req = replay_http(row,method,cookie,body)
     Trace.reset()
     let res = http.call_req(req)
     let actual = res.status.to_i64()
@@ -408,6 +460,8 @@ priv fn request_source(row: Event) -> str {
     if s.contains("OriginDenied") || s.contains("Upgrade") { return "rain_web.blood RainStream" }
     if s.contains("Unmatched") { return "web.json" }
     if s.contains("CsrfDenied") { return "rain_web.blood csrf_valid" }
+    if s.contains("WriteKeyInvalid") { return "rain_web.blood write_key" }
+    if s.contains("WriteReplayed") || s.contains("WriteConflict") || s.contains("WriteUnavailable") { return "rain_web.blood write_once" }
     if s.contains("MiddlewareDenied") { return "web_app.blood web_before" }
     if recovery_event(row) { return "rain_web.blood recover_account" }
     if s.contains("Authentication") { return "rain_web.blood authenticate" }
@@ -459,6 +513,29 @@ test "standalone attempts persist without a request link" {
         record_attempt(RunReport { id:9,attempt:1,completed:true,at:12,duration_us:45 })?
         assert sql"SELECT count(*) FROM rain_events WHERE job_id=9 AND attempt=1 AND request_id=''".scalar<i64>()? == 1
     }
+}
+
+test "write diagnostics distinguish uncertainty, scope loss and a completed retry" {
+    let row = Event { seq:1, at:1, event:"http.request", request_id:"sample", method:"POST", pattern:"/example", route:2, status:201, duration_us:1, stages:"Committed", job_id:0, attempt:0 }
+    assert write_diagnostic(row).is_empty()
+    row.stages = "WriteKeyed Committed"
+    assert write_diagnostic(row) == "committed"
+    row.stages = "WriteKeyed Committed FlashSkipped"
+    assert write_diagnostic(row) == "committed" && hint(row).contains("do not resubmit")
+    row.stages = "WriteKeyed WriteReplayed"
+    assert write_diagnostic(row) == "replayed" && replay_block(row).is_empty()
+    assert request_source(row) == "rain_web.blood write_once"
+    row.status = 409
+    row.stages = "WriteKeyed WriteConflict"
+    assert write_diagnostic(row) == "input_conflict"
+    row.stages = "WriteKeyed WriteUnavailable"
+    assert write_diagnostic(row) == "result_unavailable" && !replay_block(row).is_empty()
+    row.status = 403
+    row.stages = "WriteKeyed PolicyDenied"
+    assert write_diagnostic(row) == "denied"
+    row.status = 500
+    row.stages = "WriteKeyed DatabaseError"
+    assert write_diagnostic(row) == "unconfirmed"
 }
 
 test "recovery diagnostics identify the handler and deny replay by route or pattern" {
