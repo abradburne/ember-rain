@@ -10,8 +10,8 @@ priv fn ready() -> bool needs { sql.Db } fails { sql.Error } {
     true
 }
 
-priv fn readiness() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
-    let ok = ready()?
+priv fn readiness(runtime: bool) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let ok = runtime && ready()?
     let database = database_name()
     std.sys.Stdio.write_out("{\"ready\":$ok,\"database\":\"$database\"}\n") ?? return 1u8
     if ok { 0u8 } else { 1u8 }

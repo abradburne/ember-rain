@@ -1,0 +1,33 @@
+namespace app
+
+@derive(std.Json)
+priv struct SearchInput { query: str }
+
+@derive(std.Json,sql.Row)
+priv struct Hit { id: i64, room_id: i64, creator_id: i64, body: str, sent_at: i64, author: str, byte_size: i64 }
+
+priv fn seed_search() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("INSERT INTO rain_search(space,record_id,body) SELECT 'messages',m.id,m.body FROM messages m WHERE NOT EXISTS (SELECT 1 FROM rain_search s WHERE s.space='messages' AND s.record_id=m.id) ON CONFLICT(space,record_id) DO NOTHING")?
+}
+
+priv fn can_download(account: i64, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM messages m JOIN memberships mm ON mm.room_id=m.room_id WHERE mm.user_id=$account AND m.id=$id".scalar<i64>()? == 1
+}
+
+priv fn search_messages(account: i64, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let input = std.json.decode_bytes<SearchInput>(req.body_bytes()) ?? return invalid_input()
+    let query = search_terms(input.query) ?? return invalid_input()
+    let hits = matching_ids("messages",query)?
+    let results = sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN memberships mm ON mm.room_id=m.room_id JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE mm.user_id=$account AND m.id IN ($hits) ORDER BY m.id DESC LIMIT 100".query_as<Hit>()?
+    remember_search(account,query)?
+    http.Response.json(200,results)
+}
+
+priv fn message_list(room: i64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id,m.room_id,m.creator_id,m.body,m.sent_at,u.name AS author,coalesce(f.byte_size,0) AS byte_size FROM messages m JOIN users u ON u.id=m.creator_id LEFT JOIN rain_files f ON f.space='messages' AND f.record_id=m.id WHERE m.room_id=$room ORDER BY m.id DESC LIMIT 100".query_as<Hit>()?
+}
+
+priv fn file_link(id: i64, size: i64) -> Markup {
+    if size == 0 { return Markup {} }
+    Markup { html:"<a class=\"download\" href=\"/attachments/$id\" download>Download · $size bytes</a>" }
+}

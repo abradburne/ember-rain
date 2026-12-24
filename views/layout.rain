@@ -26,6 +26,84 @@ async function api(path,data,method='POST'){
   if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status})
   return value
 }
+const finder=$('#finder'),query=$('#query'),results=$('#results'),title=$('#resultTitle')
+const uploader=$('#uploader'),fileInput=$('#fileInput')
+let sequence=0,focusPost=0,pendingFile=null,sending=false
+function closeSearch(){
+  sequence++;results.replaceChildren();query.value='';finder.hidePopover()
+}
+async function search(phrase){
+  const n=++sequence
+  results.replaceChildren();title.textContent='Searching…';$('#erase').hidden=true
+  try{
+    const data=phrase?await api('searches',{query:phrase}):await api('searches')
+    if(n!==sequence)return
+    if(!phrase){
+      title.textContent=data.length?'Recent searches':'Search all your conversations'
+      $('#erase').hidden=!data.length
+      for(const row of data){
+        const b=el('button',row.phrase)
+        b.onclick=()=>{query.value=row.phrase;search(row.phrase)}
+        results.append(b)
+      }
+      return
+    }
+    const rooms=await api('rooms')
+    if(n!==sequence)return
+    const names=new Map(rooms.map(r=>[r.id,r.name]))
+    title.textContent=data.length?(data.length===100?'Latest 100 matches':data.length===1?'1 match':data.length+' matches'):'No matches'
+    for(const row of data){
+      if(!names.has(row.room_id))continue
+      const b=el('button','')
+      b.dataset.room=row.room_id
+      b.append(el('small',names.get(row.room_id)+' · '+row.author+' · '+new Date(row.sent_at).toLocaleDateString()),el('p',row.body))
+      b.onclick=()=>{closeSearch();focusPost=row.id;if(room===row.room_id)refresh().catch(warn);else select(row.room_id)}
+      results.append(b)
+      if(row.byte_size){
+        const a=el('a','Download · '+row.byte_size+' bytes')
+        a.className='download';a.href='/attachments/'+row.id;a.download='';results.append(a)
+      }
+    }
+  }catch(e){if(n===sequence)title.textContent=e.message}
+}
+finder.onbeforetoggle=e=>{
+  if(e.newState==='open'){search('')}
+  else{sequence++;results.replaceChildren();query.value=''}
+}
+finder.ontoggle=e=>{if(e.newState==='open')query.focus()}
+$('#searchForm').onsubmit=e=>{e.preventDefault();search(query.value.trim())}
+query.oninput=()=>{if(!query.value)search('')}
+$('#erase').onclick=async()=>{try{await api('searches',{},'DELETE');search('')}catch(e){title.textContent=e.message}}
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();finder.showPopover()}
+})
+function chooseFile(file){
+  if(!file||!room||box.disabled||sending||selectedRoom?.id!==room)return
+  if(!file.size||file.size>2097152){warn(Error('Choose a non-empty file up to 2 MiB.'));return}
+  pendingFile={file,to:room}
+  $('#filename').textContent=file.name+' · '+file.size+' bytes'
+  $('#target').textContent='Share with '+selectedRoom.name
+  uploader.showPopover()
+}
+fileInput.onchange=()=>{chooseFile(fileInput.files[0]);fileInput.value=''}
+$('#attach').onclick=()=>fileInput.click()
+$('#feed').ondragover=e=>e.preventDefault()
+$('#feed').ondrop=e=>{e.preventDefault();chooseFile(e.dataTransfer.files[0])}
+box.onpaste=e=>{if(e.clipboardData.files.length){e.preventDefault();chooseFile(e.clipboardData.files[0])}}
+uploader.ontoggle=e=>{if(e.newState==='closed')pendingFile=null}
+$('#sendFile').onclick=async()=>{
+  if(!pendingFile||sending||room!==pendingFile.to)return
+  const {file,to}=pendingFile
+  sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
+  try{
+    const token=(await api('auth/csrf')).token
+    const r=await fetch('/rooms/'+to+'/attachments',{method:'POST',headers:{'X-CSRF-Token':token,'X-Rain-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'},body:file})
+    if(!r.ok)throw Error((await r.json().catch(()=>null))?.message||'Could not send file')
+    await r.json();last='';await refresh()
+  }catch(e){warn(e)}finally{sending=false}
+}
+
+$('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return
   const ws=new WebSocket('/live/'+topic)
@@ -128,6 +206,8 @@ async function refresh(){
   const [users,rooms]=await Promise.all([api('users'),api('rooms')])
   if(ticket!==version)return
   const person=id=>users.find(x=>x.id===id)?.name||'User '+id
+  if(finder.matches(':popover-open')&&Array.from(results.querySelectorAll('[data-room]')).some(b=>!rooms.some(x=>x.id===Number(b.dataset.room))))closeSearch()
+  if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
   if(!rooms.some(x=>x.id===room)){
     room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
@@ -184,7 +264,7 @@ async function refresh(){
   const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
   $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
   $('#details').hidden=!selectedRoom?.manage
-  box.disabled=$('#compose button').disabled=!joined
+  box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
   $('#notice').textContent=''
   if(!room&&!feed.children.length){
@@ -202,6 +282,12 @@ async function refresh(){
   }
   last=String(room)
   feed.scrollTop=bottom?feed.scrollHeight:position
+  if(focusPost){
+    const target=Array.from(ids).find(el=>Number(el.textContent)===focusPost)?.closest('article')
+    if(target){target.classList.add('focused');target.scrollIntoView({block:'center'})}
+    else $('#notice').textContent='This match is older than the latest 100 messages.'
+    focusPost=0
+  }
   requestAnimationFrame(()=>acknowledge())
 }
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}

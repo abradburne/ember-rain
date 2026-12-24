@@ -70,3 +70,19 @@ Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS
 SQLite at rain.db remains the default. To test PostgreSQL, unset RAIN_DB and inject RAIN_DATABASE_URL for a separate database. Check `rain plan --postgres` and `rain status` before `rain migrate`. This initializes a schema and leaves SQLite data where it is. Run the same web and worker commands with the same environment. Blood's PostgreSQL authentication and TLS are experimental. Keep this installation restricted to testing.
 
 Use `rain deploy --check` for the checked-in Linux templates and `rain release` for the verified binary and manifest. Build on the target platform. Follow [the runbook](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) before installing. Check /_rain/live and /_rain/ready through the configured host. Inspect `rain metrics` for chat backlog and expired maintenance leases. Look up X-Request-ID in the web service JSON events. Keep cookies, URLs, passwords and message text out of logs.
+
+## Attachments and search
+
+Use **+** in the composer, drop a file onto the timeline or paste a file. Confirm the destination and filename before sending. One file creates one message. A draft in the text box stays separate. The server stores the file with the message transaction in SQLite or PostgreSQL. Existing conversations are indexed when you run `rain migrate`, even if `rain status` shows zero pending model migrations.
+
+Use **Search chats** or Cmd/Ctrl+K. Results include messages and filenames across your current rooms and directs. Selecting a result opens its conversation and highlights it when it is in the most recent 100 messages. Older matches remain readable in search. Use Clear to remove recent queries. File selection and search need JavaScript. The server renders download links for authenticated members, including without JavaScript.
+
+| Route | Contract |
+| --- | --- |
+| POST /rooms/{id}/attachments | Send 1 byte through 2 MiB as application/octet-stream. X-Rain-Filename is a percent-encoded UTF-8 basename. Returns a message. |
+| GET /attachments/{id} | Use the message ID. The server checks current membership before returning a binary download. |
+| POST /searches | Send `{"query":"project notes"}`. Returns up to 100 newest visible matches. Positive byte_size identifies files. |
+| GET /searches | Returns the current user's ten most recent distinct queries. |
+| DELETE /searches | Clears only the current user's search history. |
+
+The generated client exposes uploadAttachment, downloadAttachment, searchMessages, recentSearches and clearSearches. All mutations require CSRF. Files are stored in plaintext and served as downloads. There are no inline previews, virus scans or aggregate storage quotas. Use trusted test accounts and include the database in backups.

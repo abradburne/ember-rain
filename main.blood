@@ -30,14 +30,14 @@ priv fn database_error(_err: sql.Error) -> http.Response {
 }
 
 priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
+    if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()?; seed_search()? }
     let before = applied_count()?
     let total = migrations().len()
     let database = database_name()
-    if args.len() == 1 && args[0] == "ready" { return readiness()? }
+    if args.len() == 1 && args[0] == "ready" { return readiness(content_ready() ?? false)? }
     if args.len() == 1 && args[0] == "metrics" { return metrics()? }
     if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
-        if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
+        if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()?; seed_search()? }
         let current = applied_count()?
         std.sys.Stdio.write_out("{\"ok\":true,\"database\":\"$database\",\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
     } else if before != total {

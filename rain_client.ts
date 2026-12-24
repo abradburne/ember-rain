@@ -14,15 +14,21 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (binary) headers.Accept = 'application/octet-stream'
+  const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
+  if (file) {
+    headers['Content-Type'] = 'application/octet-stream'
+    headers['X-Rain-Filename'] = encodeURIComponent(file.name)
+  } else if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (method !== 'GET') {
     const token = await send<{ token: string }>('GET', '/auth/csrf')
     headers['X-CSRF-Token'] = token.token
   }
   const result = await fetch(url, { method, headers, credentials: 'same-origin', mode: 'same-origin',
-    body: body === undefined ? undefined : JSON.stringify(body) })
+    body: file ?? (body === undefined ? undefined : JSON.stringify(body)) })
+  if (binary && result.ok) return await result.blob() as T
   const text = await result.text()
   let data: unknown
   try { data = text ? JSON.parse(text) : undefined }
@@ -50,6 +56,11 @@ export const paths = {
   setInvolvement: (id: number) => '/rooms/' + identifier(id, 1) + '/involvement',
   csrf: () => '/auth/csrf',
   chat: (id: number) => '/chat/' + identifier(id, 1) + '',
+  uploadAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/attachments',
+  downloadAttachment: (id: number) => '/attachments/' + identifier(id, 1) + '',
+  searchMessages: () => '/searches',
+  recentSearches: () => '/searches',
+  clearSearches: () => '/searches',
 } as const
 
 export const api = {
@@ -63,7 +74,7 @@ export const api = {
   create_rooms: (body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.create_rooms(), body),
   create_messages: (body: { "room_id": number; "body": string }) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body),
   room_memberships: (id: number) => send<Array<{ "id": number; "user_id": number; "room_id": number }>>('GET', paths.room_memberships(id)),
-  room_messages: (id: number) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>>('GET', paths.room_messages(id)),
+  room_messages: (id: number) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('GET', paths.room_messages(id)),
   reviseRoom: (id: number, body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('PUT', paths.reviseRoom(id), body),
   openDirect: (body: { "user_ids": Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.openDirect(), body),
   listNotifications: () => send<Array<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>>('GET', paths.listNotifications()),
@@ -71,4 +82,9 @@ export const api = {
   setInvolvement: (id: number, body: { "preference": "mentions" | "everything" | "nothing" }) => send<{ "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" }>('PUT', paths.setInvolvement(id), body),
   csrf: () => send<{ "token": string }>('GET', paths.csrf()),
   chat: (id: number) => send<{ "component": string; "props": { "room_id": number; "account_id": number }; "url": string; "version": string; "title": string; "html": string; "flash": string }>('GET', paths.chat(id)),
+  uploadAttachment: (id: number, body: File) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.uploadAttachment(id), body),
+  downloadAttachment: (id: number) => send<Blob>('GET', paths.downloadAttachment(id), undefined, true),
+  searchMessages: (body: { "query": string }) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('POST', paths.searchMessages(), body),
+  recentSearches: () => send<Array<{ "phrase": string }>>('GET', paths.recentSearches()),
+  clearSearches: () => send<void>('DELETE', paths.clearSearches()),
 } as const

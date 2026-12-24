@@ -1,1 +1,1 @@
-<article><span hidden class="message-id">{@id}</span><i aria-hidden="true">✦</i><div>{+byline}<p>{@body}</p></div></article>
+<article><span hidden class="message-id">{@id}</span><i aria-hidden="true">✦</i><div>{+byline}<p>{@body}</p>{+file}</div></article>

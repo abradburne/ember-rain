@@ -85,8 +85,25 @@ dialog input:not([type=checkbox]),dialog select{display:block;width:100%;margin-
 nav a{display:block;padding:10px;color:#fffcf6;overflow-wrap:anywhere}
 #notifications{list-style:none;padding:0;margin:0}
 footer form{display:inline}
+#find,#attach{background:#f1e9de;font-size:13px;color:#413647}
+#find{margin:0 0 10px;text-align:left;background:#473a52;color:white}
+#attach{order:-1;font-size:21px;padding:4px 10px}
+.download{display:inline-block;padding:6px 10px;margin-top:4px;border-radius:9px;background:#f1e9de;color:#583e56;text-decoration:none;font-size:13px;font-weight:650}
+.download:hover{text-decoration:underline}
+#finder,#uploader{border:0;border-radius:19px;padding:22px;width:min(90vw,540px);max-height:80dvh;color:inherit;background:#fffcf6;box-shadow:0 20px 60px #1b112340}
+#finder::backdrop,#uploader::backdrop{background:#231a2c80}
+#searchForm{gap:6px}
+#finder .group{padding:12px 0;color:#786875;font-size:13px}
+#finder .group button,#actionsFile button:first-child,#searchForm button:last-child{background:#eee6df;width:auto;font-size:14px;padding:6px 10px;margin:0}
+#results button{display:block;width:100%;text-align:left;overflow-wrap:anywhere;background:white;margin:4px 0;font-weight:500}
+#results button:hover{background:#f3e7de}
+#results small{display:block;overflow-wrap:anywhere}
+#actionsFile{display:flex;gap:8px;margin-top:16px;justify-content:end}
+#filename{font-weight:650}
+article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
+@media(max-width:680px){#find{width:auto;margin:0;grid-column:1;grid-row:1}#finder{padding:12px}#searchForm button{padding:8px}}
 </style><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
-<details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">"#####)
+<button id="find" popovertarget="finder" hidden>Search chats</button><details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">"#####)
     html.push(v_rooms.html)
     html.push(r#####"</nav>
 <div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages">"#####)
@@ -112,6 +129,11 @@ footer form{display:inline}
 <div id="picker"><label>People</label><small> · You’re included</small><div id="people"></div></div>
 <p id="warning"></p><p role="alert"></p>
 <div id="actions"><button type="button" id="cancel">Cancel</button><button id="save">Create</button></div></form></dialog>
+<div id="finder" popover>
+<form id="searchForm" role="search"><input type="search" id="query" aria-label="Search messages and files" placeholder="Search messages and files" maxlength="200" required autocomplete="off"><button>Search</button><button type="button" popovertarget="finder" aria-label="Close search">×</button></form>
+<div class="group"><strong id="resultTitle" role="status"></strong><button hidden id="erase">Clear</button></div>
+<div id="results"></div></div>
+<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 2 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>
 "#####)
     Markup { html }
 }
@@ -122,7 +144,7 @@ priv fn view_compose(v_csrf: Markup, v_room: Markup) -> Markup {
     html.push(v_csrf.html)
     html.push(r#####""#####)
     html.push(v_room.html)
-    html.push(r#####"<textarea name="body" rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button>Send ↑</button></form>
+    html.push(r#####"<input id="fileInput" type="file" hidden><textarea name="body" rows="1" maxlength="4000" required aria-label="Message" placeholder="Write a message…"></textarea><button type="submit">Send ↑</button><button id="attach" type="button" aria-label="Attach file" title="Attach a file up to 2 MiB" hidden>+</button></form>
 "#####)
     Markup { html }
 }
@@ -183,6 +205,84 @@ async function api(path,data,method='POST'){
   if(!res.ok)throw Object.assign(Error(value.message||'Request failed'),{status:res.status})
   return value
 }
+const finder=$('#finder'),query=$('#query'),results=$('#results'),title=$('#resultTitle')
+const uploader=$('#uploader'),fileInput=$('#fileInput')
+let sequence=0,focusPost=0,pendingFile=null,sending=false
+function closeSearch(){
+  sequence++;results.replaceChildren();query.value='';finder.hidePopover()
+}
+async function search(phrase){
+  const n=++sequence
+  results.replaceChildren();title.textContent='Searching…';$('#erase').hidden=true
+  try{
+    const data=phrase?await api('searches',{query:phrase}):await api('searches')
+    if(n!==sequence)return
+    if(!phrase){
+      title.textContent=data.length?'Recent searches':'Search all your conversations'
+      $('#erase').hidden=!data.length
+      for(const row of data){
+        const b=el('button',row.phrase)
+        b.onclick=()=>{query.value=row.phrase;search(row.phrase)}
+        results.append(b)
+      }
+      return
+    }
+    const rooms=await api('rooms')
+    if(n!==sequence)return
+    const names=new Map(rooms.map(r=>[r.id,r.name]))
+    title.textContent=data.length?(data.length===100?'Latest 100 matches':data.length===1?'1 match':data.length+' matches'):'No matches'
+    for(const row of data){
+      if(!names.has(row.room_id))continue
+      const b=el('button','')
+      b.dataset.room=row.room_id
+      b.append(el('small',names.get(row.room_id)+' · '+row.author+' · '+new Date(row.sent_at).toLocaleDateString()),el('p',row.body))
+      b.onclick=()=>{closeSearch();focusPost=row.id;if(room===row.room_id)refresh().catch(warn);else select(row.room_id)}
+      results.append(b)
+      if(row.byte_size){
+        const a=el('a','Download · '+row.byte_size+' bytes')
+        a.className='download';a.href='/attachments/'+row.id;a.download='';results.append(a)
+      }
+    }
+  }catch(e){if(n===sequence)title.textContent=e.message}
+}
+finder.onbeforetoggle=e=>{
+  if(e.newState==='open'){search('')}
+  else{sequence++;results.replaceChildren();query.value=''}
+}
+finder.ontoggle=e=>{if(e.newState==='open')query.focus()}
+$('#searchForm').onsubmit=e=>{e.preventDefault();search(query.value.trim())}
+query.oninput=()=>{if(!query.value)search('')}
+$('#erase').onclick=async()=>{try{await api('searches',{},'DELETE');search('')}catch(e){title.textContent=e.message}}
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();finder.showPopover()}
+})
+function chooseFile(file){
+  if(!file||!room||box.disabled||sending||selectedRoom?.id!==room)return
+  if(!file.size||file.size>2097152){warn(Error('Choose a non-empty file up to 2 MiB.'));return}
+  pendingFile={file,to:room}
+  $('#filename').textContent=file.name+' · '+file.size+' bytes'
+  $('#target').textContent='Share with '+selectedRoom.name
+  uploader.showPopover()
+}
+fileInput.onchange=()=>{chooseFile(fileInput.files[0]);fileInput.value=''}
+$('#attach').onclick=()=>fileInput.click()
+$('#feed').ondragover=e=>e.preventDefault()
+$('#feed').ondrop=e=>{e.preventDefault();chooseFile(e.dataTransfer.files[0])}
+box.onpaste=e=>{if(e.clipboardData.files.length){e.preventDefault();chooseFile(e.clipboardData.files[0])}}
+uploader.ontoggle=e=>{if(e.newState==='closed')pendingFile=null}
+$('#sendFile').onclick=async()=>{
+  if(!pendingFile||sending||room!==pendingFile.to)return
+  const {file,to}=pendingFile
+  sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
+  try{
+    const token=(await api('auth/csrf')).token
+    const r=await fetch('/rooms/'+to+'/attachments',{method:'POST',headers:{'X-CSRF-Token':token,'X-Rain-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'},body:file})
+    if(!r.ok)throw Error((await r.json().catch(()=>null))?.message||'Could not send file')
+    await r.json();last='';await refresh()
+  }catch(e){warn(e)}finally{sending=false}
+}
+
+$('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return
   const ws=new WebSocket('/live/'+topic)
@@ -285,6 +385,8 @@ async function refresh(){
   const [users,rooms]=await Promise.all([api('users'),api('rooms')])
   if(ticket!==version)return
   const person=id=>users.find(x=>x.id===id)?.name||'User '+id
+  if(finder.matches(':popover-open')&&Array.from(results.querySelectorAll('[data-room]')).some(b=>!rooms.some(x=>x.id===Number(b.dataset.room))))closeSearch()
+  if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
   if(!rooms.some(x=>x.id===room)){
     room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
@@ -341,7 +443,7 @@ async function refresh(){
   const kind={open:'Open room',closed:'Private room',direct:'Direct message'}[selectedRoom?.visibility]
   $('#members').textContent=room?kind+' · '+members.map(x=>person(x.user_id)).join(', '):'Local workspace'
   $('#details').hidden=!selectedRoom?.manage
-  box.disabled=$('#compose button').disabled=!joined
+  box.disabled=$('#attach').disabled=$('#compose button[type=submit]').disabled=!joined
   box.placeholder=room?'Message '+selectedRoom.name+'…':'Choose or create a conversation'
   $('#notice').textContent=''
   if(!room&&!feed.children.length){
@@ -359,6 +461,12 @@ async function refresh(){
   }
   last=String(room)
   feed.scrollTop=bottom?feed.scrollHeight:position
+  if(focusPost){
+    const target=Array.from(ids).find(el=>Number(el.textContent)===focusPost)?.closest('article')
+    if(target){target.classList.add('focused');target.scrollIntoView({block:'center'})}
+    else $('#notice').textContent='This match is older than the latest 100 messages.'
+    focusPost=0
+  }
   requestAnimationFrame(()=>acknowledge())
 }
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
@@ -386,7 +494,7 @@ priv fn view_logout(v_csrf: Markup) -> Markup {
     Markup { html }
 }
 
-priv fn view_message(v_id: str, v_byline: Markup, v_body: str) -> Markup {
+priv fn view_message(v_id: str, v_byline: Markup, v_body: str, v_file: Markup) -> Markup {
     let html = ""
     html.push(r#####"<article><span hidden class="message-id">"#####)
     html.push(view_escape(v_id))
@@ -394,7 +502,9 @@ priv fn view_message(v_id: str, v_byline: Markup, v_body: str) -> Markup {
     html.push(v_byline.html)
     html.push(r#####"<p>"#####)
     html.push(view_escape(v_body))
-    html.push(r#####"</p></div></article>
+    html.push(r#####"</p>"#####)
+    html.push(v_file.html)
+    html.push(r#####"</div></article>
 "#####)
     Markup { html }
 }
@@ -435,6 +545,11 @@ priv enum WebRoute {
     Op_setInvolvement(i64),
     Op_csrf,
     Op_chat(i64),
+    Op_uploadAttachment(i64),
+    Op_downloadAttachment(i64),
+    Op_searchMessages,
+    Op_recentSearches,
+    Op_clearSearches,
 }
 
 priv fn typed_route(req: http.Request) -> Option<WebRoute> {
@@ -502,14 +617,38 @@ priv fn typed_route(req: http.Request) -> Option<WebRoute> {
         if id <= 0 { return .None }
         return .Some(.Op_chat(id))
     }
+    if req.method() == .Post && path == "/rooms/{id}/attachments" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_uploadAttachment(id))
+    }
+    if req.method() == .Get && path == "/attachments/{id}" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_downloadAttachment(id))
+    }
+    if req.method() == .Post && path == "/searches" {
+        return .Some(.Op_searchMessages)
+    }
+    if req.method() == .Get && path == "/searches" {
+        return .Some(.Op_recentSearches)
+    }
+    if req.method() == .Delete && path == "/searches" {
+        return .Some(.Op_clearSearches)
+    }
     .None
 }
 
 priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add_endpoint(http.get_route("/notifications"),1000014)?
-    b.add_endpoint(http.put_route("/rooms/{id}/read"),1000015)?
-    b.add_endpoint(http.put_route("/rooms/{id}/involvement"),1000016)?
-    b.add_endpoint(http.get_route("/chat/{id}"),1000018)?
+    b.add_endpoint(http.get_route("/notifications").with_max_body(65536),1000014)?
+    b.add_endpoint(http.put_route("/rooms/{id}/read").with_max_body(65536),1000015)?
+    b.add_endpoint(http.put_route("/rooms/{id}/involvement").with_max_body(65536),1000016)?
+    b.add_endpoint(http.get_route("/chat/{id}").with_max_body(65536),1000018)?
+    b.add_endpoint(http.post_route("/rooms/{id}/attachments").with_max_body(UPLOAD_LIMIT),1000019)?
+    b.add_endpoint(http.get_route("/attachments/{id}").with_max_body(65536),1000020)?
+    b.add_endpoint(http.post_route("/searches").with_max_body(65536),1000021)?
+    b.add_endpoint(http.get_route("/searches").with_max_body(65536),1000022)?
+    b.add_endpoint(http.delete_route("/searches").with_max_body(65536),1000023)?
 }
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
@@ -1389,6 +1528,12 @@ priv fn web_contract() -> str { r#####"{
                       },
                       "sent_at": {
                         "type": "integer"
+                      },
+                      "author": {
+                        "type": "string"
+                      },
+                      "byte_size": {
+                        "type": "integer"
                       }
                     },
                     "required": [
@@ -1396,7 +1541,9 @@ priv fn web_contract() -> str { r#####"{
                       "room_id",
                       "creator_id",
                       "body",
-                      "sent_at"
+                      "sent_at",
+                      "author",
+                      "byte_size"
                     ]
                   }
                 }
@@ -1969,8 +2116,287 @@ priv fn web_contract() -> str { r#####"{
           }
         }
       }
+    },
+    "/rooms/{id}/attachments": {
+      "post": {
+        "operationId": "uploadAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Rain-Filename",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Percent-encoded UTF-8 basename. Send 1 to 2097152 bytes."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "room_id": {
+                      "type": "integer"
+                    },
+                    "creator_id": {
+                      "type": "integer"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "sent_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "room_id",
+                    "creator_id",
+                    "body",
+                    "sent_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "413": {
+            "description": "Upload exceeds 2 MiB"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/attachments/{id}": {
+      "get": {
+        "operationId": "downloadAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Missing file"
+          }
+        }
+      }
+    },
+    "/searches": {
+      "post": {
+        "operationId": "searchMessages",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "room_id": {
+                        "type": "integer"
+                      },
+                      "creator_id": {
+                        "type": "integer"
+                      },
+                      "body": {
+                        "type": "string"
+                      },
+                      "sent_at": {
+                        "type": "integer"
+                      },
+                      "author": {
+                        "type": "string"
+                      },
+                      "byte_size": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "room_id",
+                      "creator_id",
+                      "body",
+                      "sent_at",
+                      "author",
+                      "byte_size"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      },
+      "get": {
+        "operationId": "recentSearches",
+        "x-rain-route": true,
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "phrase": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "phrase"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearSearches",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
     }
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "6fffb59a2cceac89570b0bda98c99affaf404477756ac3ff30dec8093e8741ee"
+priv const VIEW_VERSION: str = "c931b84a400247cb167a5777891298adedba5e27de9e271d6e18192d0604aa92"

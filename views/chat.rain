@@ -47,8 +47,25 @@ dialog input:not([type=checkbox]),dialog select{display:block;width:100%;margin-
 nav a{display:block;padding:10px;color:#fffcf6;overflow-wrap:anywhere}
 #notifications{list-style:none;padding:0;margin:0}
 footer form{display:inline}
+#find,#attach{background:#f1e9de;font-size:13px;color:#413647}
+#find{margin:0 0 10px;text-align:left;background:#473a52;color:white}
+#attach{order:-1;font-size:21px;padding:4px 10px}
+.download{display:inline-block;padding:6px 10px;margin-top:4px;border-radius:9px;background:#f1e9de;color:#583e56;text-decoration:none;font-size:13px;font-weight:650}
+.download:hover{text-decoration:underline}
+#finder,#uploader{border:0;border-radius:19px;padding:22px;width:min(90vw,540px);max-height:80dvh;color:inherit;background:#fffcf6;box-shadow:0 20px 60px #1b112340}
+#finder::backdrop,#uploader::backdrop{background:#231a2c80}
+#searchForm{gap:6px}
+#finder .group{padding:12px 0;color:#786875;font-size:13px}
+#finder .group button,#actionsFile button:first-child,#searchForm button:last-child{background:#eee6df;width:auto;font-size:14px;padding:6px 10px;margin:0}
+#results button{display:block;width:100%;text-align:left;overflow-wrap:anywhere;background:white;margin:4px 0;font-weight:500}
+#results button:hover{background:#f3e7de}
+#results small{display:block;overflow-wrap:anywhere}
+#actionsFile{display:flex;gap:8px;margin-top:16px;justify-content:end}
+#filename{font-weight:650}
+article.focused{background:#ffedcd;border-radius:12px;outline:7px solid #ffedcd}
+@media(max-width:680px){#find{width:auto;margin:0;grid-column:1;grid-row:1}#finder{padding:12px}#searchForm button{padding:8px}}
 </style><main><aside><h1><svg viewBox="0 0 32 40" aria-hidden="true"><path fill="#ff874f" d="M19 1C23 16 5 13 5 27a12 12 0 0 0 24 0C29 16 24 8 19 1Z"/><path fill="#ffd590" d="M16 18c4 8-7 8-4 16 4 8 15 1 10-7Z"/></svg>Ember</h1>
-<details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">{+rooms}</nav>
+<button id="find" popovertarget="finder" hidden>Search chats</button><details id="alerts" hidden><summary aria-live="polite"></summary><div></div></details><div id="channels"><div class="group"><label>Rooms</label><button id="create" aria-label="New room" title="New room">+</button></div><nav id="rooms" aria-label="Rooms">{+rooms}</nav>
 <div class="group"><label>Directs</label><button id="dm" aria-label="New direct message" title="New direct message">+</button></div><nav id="directs" aria-label="Direct messages">{+directs}</nav></div>
 <footer><label>Signed in</label><b id="identity">{@name}</b>{+logout}</footer></aside>
 <section><header><div><h2 id="title">{@title}</h2><small id="members"></small></div><div id="tools"><select hidden id="preference" aria-label="Notifications for this conversation" title="Notify me"><option value="mentions">Mentions</option><option value="everything">All messages</option><option value="nothing">Muted</option></select><button hidden id="mark">Mark all read</button><button hidden id="details">Edit room</button></div></header>
@@ -60,3 +77,8 @@ footer form{display:inline}
 <div id="picker"><label>People</label><small> · You’re included</small><div id="people"></div></div>
 <p id="warning"></p><p role="alert"></p>
 <div id="actions"><button type="button" id="cancel">Cancel</button><button id="save">Create</button></div></form></dialog>
+<div id="finder" popover>
+<form id="searchForm" role="search"><input type="search" id="query" aria-label="Search messages and files" placeholder="Search messages and files" maxlength="200" required autocomplete="off"><button>Search</button><button type="button" popovertarget="finder" aria-label="Close search">×</button></form>
+<div class="group"><strong id="resultTitle" role="status"></strong><button hidden id="erase">Clear</button></div>
+<div id="results"></div></div>
+<div id="uploader" popover><strong>Share a file</strong><p id="target"></p><p id="filename"></p><small>Maximum file size · 2 MiB</small><div id="actionsFile"><button popovertarget="uploader">Cancel</button><button id="sendFile">Send file</button></div></div>

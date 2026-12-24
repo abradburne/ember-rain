@@ -1,0 +1,70 @@
+namespace app
+
+priv fn upload_test(cookie: str, path: str, name: str) -> http.TestRes needs { http.App } {
+    let req = http.TestReq.new(.Post,path).header("Cookie",cookie).header("X-CSRF-Token",csrf_token(cookie_value(cookie,"rain_session"),""))
+    http.call_req(req.header("Content-Type","application/octet-stream").header("X-Rain-Filename",name).body_bytes([0u8,255u8,1u8]))
+}
+
+test "attachments and full text results follow current membership including revocation" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        let sam = test_session("Sam")?
+        assert as_user(ada,.Post,"/rooms",r#"{"name":"Plans","visibility":"closed","user_ids":[2]}"#).status == 201
+        let path = "/rooms/1/attachments"
+        assert upload_test(sam,path,"secret.txt").status == 403
+        assert upload_test(ada,path,"..%2Fsecret").status == 422
+        assert upload_test(ada,path,"secret%20AND%20report.txt").status == 201
+        let res = as_user(max,.Get,"/attachments/1")
+        assert res.status == 200
+        assert res.body.len() == 3 && res.body[1] == 255
+        assert as_user(sam,.Get,"/attachments/1").status == 403
+        assert as_user(max,.Get,"/rooms/1/messages").body_text()?.contains("secret AND report.txt")
+        let q = r#"{"query":"secret AND"}"#
+        assert as_user(sam,.Post,"/searches",q).body_text()? == "[]"
+        assert as_user(max,.Post,"/searches",q).body_text()?.contains("secret AND report.txt")
+        assert as_user(ada,.Get,"/searches").body_text()? == "[]"
+        assert as_user(max,.Get,"/searches").body_text()?.contains("secret AND")
+        assert as_user(max,.Delete,"/searches").status == 204
+        assert as_user(max,.Get,"/searches").body_text()? == "[]"
+        assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Plans","visibility":"closed","user_ids":[3]}"#).status == 200
+        assert as_user(max,.Get,"/attachments/1").status == 403
+        assert as_user(max,.Post,"/searches",q).body_text()? == "[]"
+        assert as_user(sam,.Get,"/attachments/1").status == 200
+    }
+}
+
+test "search backfills old messages and failed uploads leave no bytes or search hits" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let user = test_session("Ada")?
+        assert as_user(user,.Post,"/directs",r#"{"user_ids":[]}"#).status == 200
+        let _ = save_messages(.None,DraftMessage { room_id:1,creator_id:1,body:"needle haystack",sent_at:42 })?
+        seed_search()?
+        seed_search()?
+        assert as_user(user,.Post,"/searches",r#"{"query":"NEEDLE"}"#).body_text()?.contains("haystack")
+        assert as_user(user,.Post,"/searches",r#"{"query":"needle absent"}"#).body_text()? == "[]"
+        sql.exec_script("CREATE TRIGGER fail_jobs BEFORE INSERT ON rain_jobs BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        assert upload_test(user,"/rooms/1/attachments","bad.txt").status >= 400
+        assert sql"SELECT count(*) FROM rain_files".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM rain_search".scalar<i64>()? == 1
+        assert list_messages()?.len() == 1
+    }
+}
+
+test "history is per account, limited and deduplicated with newest first" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        for i in 1..13 { remember_search(1,"word $i")? }
+        remember_search(1,"word 6")?
+        let rows = recent_searches(1)?
+        assert rows.len() == 10
+        assert rows[0].phrase == "word 6"
+        assert rows[1].phrase == "word 12"
+        assert recent_searches(2)?.is_empty()
+    }
+}
