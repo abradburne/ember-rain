@@ -618,6 +618,10 @@ priv fn guest_response(move response: http.Response, seed: str) -> http.Response
     response.with_header("Set-Cookie",browser_cookie("rain_session","",0)).with_added_header("Set-Cookie",browser_cookie("rain_csrf",seed,1800))
 }
 
+priv fn clear_guest(move response: http.Response) -> http.Response needs { Cookies } {
+    response.with_added_header("Set-Cookie",browser_cookie("rain_csrf","",0))
+}
+
 priv fn csrf_reply(req: http.Request, raw: str) -> http.Response needs { Cookies, std.sys.Random } fails { sql.Error } {
     let seed = guest_seed(req)
     if raw.is_empty() && seed.len() != 64 { seed = nonce()? }
@@ -1054,13 +1058,12 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
     let verified_salt = ""
     if register {
         let invitation = c.invitation ?? ""
-        let now = web_now()
         let salt = nonce()?
         verified_salt = salt.clone()
         let digest = password_hash(c.password, salt)?
         id = sql.tx_write(|mut tx: sql.Tx| -> i64 {
             provide { sql.InTx(tx.id()) } {
-                if registration == "invite" && !take_invite(invitation,now)? { return 0i64 }
+                if registration == "invite" && !take_invite(invitation,web_now())? { return 0i64 }
                 signup(name, salt, digest)?
             }
         })?
@@ -1082,7 +1085,7 @@ priv fn authenticate(req: http.Request, register: bool, registration: str) -> ht
         credential_flash(fingerprint("session/$raw"),if register { "Account created" } else { "Signed in" })
     }
     let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.json(200, Principal { id, name }) }
-    response.with_header("Set-Cookie",browser_cookie("rain_session",raw,28800))
+    clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session",raw,28800)))
 }
 
 pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","Access denied") }
@@ -1104,6 +1107,38 @@ pub fn still_authorized(user: Principal, req: http.Request) -> bool needs { Cook
     current.id == user.id && web_allowed(current,req)?
 }
 
+// Only the session scheme name differs between the local and deployed
+// contract. Do not rewrite examples, custom schemes or unrelated fields.
+priv fn append_contract(mut out: str, node: std.json.DocNode, path: [str], depth: u64, session: str) fails { std.Malformed } {
+    if depth == path.len() && node.as_str() == .Some("rain_session") {
+        out.push(std.json.encode(session))
+    } else if depth < path.len() && node.is_object() {
+        out.push("{")
+        let fields = node.fields()
+        let first = true
+        while fields.next(node) is .Some(pair) {
+            if !first { out.push(",") }
+            first = false
+            let key = pair.key_str()
+            out.push(std.json.encode(key))
+            out.push(":")
+            if key == path[depth] { append_contract(mut out,pair.value,path,depth+1,session)? }
+            else { std.text.push_utf8(mut out,pair.value.raw_bytes())? }
+        }
+        out.push("}")
+    } else {
+        std.text.push_utf8(mut out,node.raw_bytes())?
+    }
+}
+
+priv fn served_contract(move spec: str) -> str needs { Cookies } {
+    if !Cookies.secure() { return spec }
+    let doc = std.json.Doc.parse(spec) ?? return spec
+    let out = ""
+    append_contract(mut out,doc.root(),["components","securitySchemes","session","name"],0,cookie_name("rain_session")) ?? return spec
+    out
+}
+
 priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Response
     needs { Cookies, Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, Trace } fails { sql.Error }
 {
@@ -1123,7 +1158,7 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
         Sessions.revoke(token)?
         Live.revoke(token)
         let response = if form_request(req) { http.Response.empty(303).with_header("Location","/") } else { http.Response.empty(204) }
-        return response.with_header("Set-Cookie",browser_cookie("rain_session","",0))
+        return clear_guest(response.with_header("Set-Cookie",browser_cookie("rain_session","",0)))
     }
     let actor = Sessions.resolve(token,true)?
     Trace.mark(if actor.is_some() { .SignedIn } else { .Anonymous })
@@ -1146,7 +1181,7 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
     }
     let .Some(user) = actor else { return unauthorized() }
     if route == 900004 { return http.Response.json(200,user) }
-    if route == 1 { return http.Response.text(200, web_contract()).with_content_type("application/json") }
+    if route == 1 { return http.Response.text(200,served_contract(web_contract())).with_content_type("application/json") }
     if !web_allowed(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
     Trace.mark(.PolicyPassed)
     Trace.mark(.Handler)
@@ -2062,6 +2097,43 @@ test "encrypted sessions validate key, authenticity, expiry and revocation" {
             Sessions.revoke(raw)?
             assert Sessions.resolve(raw,false)?.is_none()
         }
+    }
+}
+
+test "production OpenAPI scopes only the session scheme" {
+    let spec = r#"{"components":{"securitySchemes":{"session":{"name":"rain_session","description":"rain_session"},"other":{"name":"rain_session"}}},"examples":["rain_session"]}"#
+    provide { LocalCookies } { assert served_contract(spec.clone()) == spec }
+    provide { CookiePolicy(true,false) } {
+        assert served_contract(spec.clone()) == r#"{"components":{"securitySchemes":{"session":{"name":"__Host-rain_session","description":"rain_session"},"other":{"name":"rain_session"}}},"examples":["rain_session"]}"#
+        let custom = spec.replace("rain_session","custom_name")
+        assert served_contract(custom.clone()) == custom
+    }
+}
+
+test "authentication clears guest state and logout cannot restore a previous seed" {
+    provide { WebTests } {
+        install_runtime()?
+        let first = http.call_req(http.TestReq.new(.Get,"/auth/csrf"))
+        let seed = cookie_value(first.header("Set-Cookie") ?? "","rain_csrf")
+        let token = csrf_token("",seed)
+        let request = http.TestReq.new(.Post,"/auth/register").header("Cookie","rain_csrf=$seed").header("X-CSRF-Token",token).header("Content-Type","application/json")
+        let result = http.call_req(request.body_text(std.json.encode(Credentials {name:"Member",password:"temporary test password"})))
+        assert result.status == 200
+        let headers = result.headers_all("Set-Cookie")
+        assert headers.len() == 2
+        let raw = cookie_value(headers[0],"rain_session")
+        assert !raw.is_empty()
+        assert headers[1] == browser_cookie("rain_csrf","",0)
+        let logout = as_user("rain_session=$raw",.Post,"/auth/logout")
+        let cleared = logout.headers_all("Set-Cookie")
+        assert cleared.len() == 2
+        assert cleared[0] == browser_cookie("rain_session","",0)
+        assert cleared[1] == browser_cookie("rain_csrf","",0)
+        let next = http.call_req(http.TestReq.new(.Get,"/auth/csrf"))
+        let fresh = cookie_value(next.header("Set-Cookie") ?? "","rain_csrf")
+        assert !fresh.is_empty() && fresh != seed
+        let stale = http.TestReq.new(.Post,"/auth/logout").header("Cookie","rain_csrf=$fresh").header("X-CSRF-Token",token)
+        assert http.call_req(stale).status == 403
     }
 }
 

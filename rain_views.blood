@@ -953,6 +953,7 @@ priv fn web_contract() -> str { r#####"{
     "/auth/register": {
       "post": {
         "operationId": "register",
+        "description": "Send credentials in the request body only. Each credential field must be unique. On success the session replaces the guest CSRF seed. Fetch a new token for the next write.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -1033,11 +1034,23 @@ priv fn web_contract() -> str { r#####"{
           "303": {
             "description": "Native form redirect to /"
           },
+          "400": {
+            "description": "Malformed JSON, repeated credential keys, ambiguous headers or unexpected query string"
+          },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
             "description": "Origin, CSRF or authorization denied"
+          },
+          "409": {
+            "description": "Registration conflict"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
           },
           "422": {
             "description": "Invalid fields",
@@ -1071,6 +1084,9 @@ priv fn web_contract() -> str { r#####"{
                 }
               }
             }
+          },
+          "429": {
+            "description": "Try again next minute"
           }
         },
         "parameters": [
@@ -1089,6 +1105,7 @@ priv fn web_contract() -> str { r#####"{
     "/auth/login": {
       "post": {
         "operationId": "login",
+        "description": "Send credentials in the request body only. Each credential field must be unique. On success the session replaces the guest CSRF seed. Fetch a new token for the next write.",
         "security": [],
         "requestBody": {
           "required": true,
@@ -1161,11 +1178,20 @@ priv fn web_contract() -> str { r#####"{
           "303": {
             "description": "Native form redirect to /"
           },
+          "400": {
+            "description": "Malformed JSON, repeated credential keys, ambiguous headers or unexpected query string"
+          },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
             "description": "Origin, CSRF or authorization denied"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
           },
           "422": {
             "description": "Invalid fields",
@@ -1199,6 +1225,9 @@ priv fn web_contract() -> str { r#####"{
                 }
               }
             }
+          },
+          "429": {
+            "description": "Try again next minute"
           }
         },
         "parameters": [
@@ -1360,6 +1389,7 @@ priv fn web_contract() -> str { r#####"{
     "/auth/logout": {
       "post": {
         "operationId": "logout",
+        "description": "Revoke the session and clear both browser cookies. Fetch a fresh CSRF token before signing in again.",
         "responses": {
           "204": {
             "description": "Success"
@@ -3223,4 +3253,4 @@ priv fn web_contract() -> str { r#####"{
 
 priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-/LCOQznj27LSPd2CmpbauusJ9YfNV6aaoI0BYoYijjM=' 'sha256-Hd2i4jaX5feCbQMpTJocJ59hAb9vPrZgZY2zaLMO/WQ='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "0140c9e500ad973e9dac4eb62ac3280ef70e14127ba16693929dbbfdc07ea4ae"
+priv const VIEW_VERSION: str = "0be4deaaa74fb898b7be4b6ebabf2485c0a000aa390d55abd439186193f4227d"

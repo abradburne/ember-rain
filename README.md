@@ -78,7 +78,7 @@ While signed out, select **Use a recovery code**. Submit the account name, code 
 
 Rain adds a Content-Security-Policy to HTML responses. It allows same-origin scripts and hashes compiled from static template scripts and the Rain browser helper. Regenerate after changing views/layout.rain. Use event listeners instead of inline HTML handlers.
 
-Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in, recovery and logout. Use the same cookies throughout and refresh the token after authentication changes. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
+Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in, recovery and logout. Keep the same browser cookie jar. Sign-in clears the guest seed and logout clears both cookies. Refresh the token after authentication changes. The authenticated `/openapi.json` endpoint identifies the cookie used in this deployment. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
 
 ## Rendering
 
