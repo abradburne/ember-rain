@@ -16,8 +16,12 @@ function identifier(id: number, min: number): string {
   return String(id)
 }
 
-async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}): Promise<T> {
+async function send<T>(method: string, url: string, body?: unknown, binary = false, part?: {token: string; offset: number}, idempotencyKey?: string): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
+  if (idempotencyKey !== undefined) {
+    if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) throw new RangeError('Invalid Idempotency-Key')
+    headers['Idempotency-Key'] = idempotencyKey
+  }
   if (binary) headers.Accept = 'application/octet-stream'
   const file = typeof File !== 'undefined' && body instanceof File ? body : undefined
   if (part) {
@@ -46,6 +50,8 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   if (!result.ok) throw new RainError(result.status, data, requestId)
   return data as T
 }
+
+export function newWriteKey(): string { return crypto.randomUUID() }
 
 export type PageWindow = {direction: 'before' | 'after' | 'around'; id: number}
 function pageQuery(cursor?: PageWindow): string {
@@ -172,7 +178,7 @@ export const api = {
   list_users: () => send<Array<{ "id": number; "name": string }>>('GET', paths.list_users()),
   list_rooms: () => send<Array<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>>('GET', paths.list_rooms()),
   create_rooms: (body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('POST', paths.create_rooms(), body),
-  create_messages: (body: { "room_id": number; "body": string }) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body),
+  create_messages: (body: { "room_id": number; "body": string }, idempotencyKey?: string) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.create_messages(), body, false, undefined, idempotencyKey),
   room_memberships: (id: number) => send<Array<{ "id": number; "user_id": number; "room_id": number; "name": string }>>('GET', paths.room_memberships(id)),
   room_messages: (id: number, cursor?: PageWindow) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('GET', paths.room_messages(id, cursor)),
   reviseRoom: (id: number, body: { "name": string; "visibility": "open" | "closed"; "user_ids"?: Array<number> }) => send<{ "id": number; "name": string; "visibility": "open" | "closed" | "direct"; "creator_id": number; "manage": boolean; "activity": { "unread": number; "alerts": number; "first_id": number; "latest_id": number; "preference": "mentions" | "everything" | "nothing" } }>('PUT', paths.reviseRoom(id), body),

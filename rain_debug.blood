@@ -4,6 +4,7 @@ namespace app
 @derive(Copy, std.Show)
 pub enum Step {
     OriginDenied, AmbiguousHeaders, Unmatched, Upgrade, CsrfSkipped, CsrfDenied, CsrfPassed, MiddlewareDenied,
+    WriteKeyInvalid, WriteReplayed, WriteConflict,
     Authentication, RateLimited, FlashSkipped, Page, Anonymous, SignedIn, PolicyDenied, PolicyPassed,
     Handler, DatabaseError, Validation, Transaction, Committed, MembershipDenied,
     UploadStart, PartAccepted, PartRejected, UploadVerified, UploadRejected, Attachment,
@@ -217,6 +218,9 @@ priv fn hint(row: Event) -> str {
     if s.contains("Unmatched") { return "Check method and path with rain routes" }
     if s.contains("DatabaseError") { return "Run rain doctor and inspect transaction constraints" }
     if s.contains("Anonymous") && row.status == 401 { return "rain_web.blood Sessions.resolve: check sign-in and expiry" }
+    if s.contains("WriteKeyInvalid") { return "Check rain context route for Idempotency-Key support and send a single valid key" }
+    if s.contains("WriteConflict") { return "A key was reused with changed input or its result is unavailable. Confirm intent before starting a new write" }
+    if s.contains("WriteReplayed") { return "An authorized retry returned the existing result without running the write again" }
     if s.contains("PolicyDenied") { return "web_app.blood web_allowed: check resource access and current membership" }
     if s.contains("MembershipDenied") { return "web_app.blood web_action: verify current membership" }
     if s.contains("PartRejected") || s.contains("UploadRejected") { return "Check the confirmed offset and expiry with rain storage explain" }

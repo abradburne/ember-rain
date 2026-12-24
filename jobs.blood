@@ -30,7 +30,11 @@ priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
         advance_room(post.room_id,post.id)?
         return
     }
-    if job.worker == "housekeeping" {
+    if job.worker == "housekeeping" || job.worker == "prune_writes" {
+        if prune_writes(now)? {
+            let _ = enqueue(JobSpec { worker:"prune_writes", queue:"maintenance", priority:9 },now)?
+        }
+        if job.worker == "prune_writes" { return }
         let cutoff = now - 604800
         let _ = sql"DELETE FROM rain_jobs WHERE state IN ('completed','cancelled') AND updated_at<$cutoff".exec()?
         let _ = sql"DELETE FROM rain_flash WHERE expires<=$now".exec()?

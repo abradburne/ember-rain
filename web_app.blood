@@ -110,7 +110,7 @@ priv fn timeline(id: i64, unread: i64, account: i64, window: Window) -> Markup n
     Markup { html:feed.finish().into_str() }
 }
 
-priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let rooms = directory(user)?
     let selected = requested
     let title = "Welcome to Ember"
@@ -131,14 +131,16 @@ priv fn chat_page(req: http.Request, user: Principal, requested: i64, csrf: Mark
         if room.visibility == "direct" { directs.append(link) } else { channels.append(link) }
     }
     if selected != 0 && !found { return forbidden() }
-    let composer = view_compose(csrf,hidden_field("room_id",std.text.show(selected)))
+    let fields = hidden_field("room_id",std.text.show(selected))
+    fields.append(write_field()?)
+    let composer = view_compose(csrf,fields)
     let feed = timeline(selected,unread,user.id,.Latest)?
     let props = ChatProps { room_id:selected, account_id:user.id, feed_digest:fragment_digest(feed) }
     let content = view_chat(composer,directs,feed,view_logout(csrf),user.name,channels,title)
     render_page(req,"Chat",title,props,content)?
 }
 
-priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup, signup_form: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn web_page(req: http.Request, actor: Option<Principal>, csrf: Markup, signup_form: Markup) -> http.Response needs { Cookies, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if actor is .Some(user) { return chat_page(req,user,0,csrf)? }
     render_page(req,"SignIn","Sign in · Ember",false,view_signin(csrf,signup_form))?
 }
@@ -338,6 +340,33 @@ priv fn direct(user: Principal, storage: str, ids: Vec<i64>) -> Room needs { sql
     room
 }
 
+priv fn post_message(tx: sql.Tx, user: Principal, req: http.Request, room: Room, draft: DraftMessage, pending: Option<PendingFile>) -> WriteOutcome<Message>
+    needs { Cookies, sql.Db, Trace, std.sys.Clock } fails { sql.Error }
+{
+    let canonical = "${room.id}/${draft.body}"
+    lock_room(room.id)?
+    if !member(user.id,room.id)? { return .Denied }
+    write_once(tx,user,req,canonical,|| -> WriteResult<Message> {
+        let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
+        if pending is .Some(file) {
+            Trace.mark(.Attachment)
+            Trace.link(attach("messages",saved.id,file)?)
+        }
+        index_text("messages",saved.id,saved.body)?
+        let members = roster(room.id)?
+        deliver(saved,room,members,pending.is_some())?
+        queue_message(saved)?
+        let recipients: Vec<i64> = []
+        for m in members { if m.user_id != user.id { recipients.push(m.user_id) } }
+        live_change([room.id],recipients)?
+        WriteResult { id:saved.id, value:saved }
+    },|id: i64| -> Option<Message> {
+        let .Some(original) = find_messages(id)? else { return .None }
+        if original.creator_id != user.id || original.room_id != room.id || original.body != draft.body { return .None }
+        .Some(original)
+    })?
+}
+
 priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid_input","Check the request fields") }
 
 priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Cookies, Sessions, Trace, Storage, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
@@ -459,32 +488,26 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
         if pending.is_some() && !still_authorized(user,req)? { Trace.mark(.PolicyDenied); return forbidden() }
         Trace.mark(.Transaction)
-        let post = sql.tx_write(|mut tx: sql.Tx| -> Option<Message> {
-            provide { sql.InTx(tx.id()) } {
-                lock_room(room.id)?
-                if !member(user.id,room.id)? { return .None }
-                let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
-                if pending is .Some(file) {
-                    Trace.mark(.Attachment)
-                    Trace.link(attach("messages",saved.id,file)?)
-                }
-                index_text("messages",saved.id,saved.body)?
-                let members = roster(room.id)?
-                deliver(saved,room,members,upload > 0)?
-                queue_message(saved)?
-                let recipients: Vec<i64> = []
-                for m in members { if m.user_id != user.id { recipients.push(m.user_id) } }
-                live_change([room.id],recipients)?
-                .Some(saved)
-            }
+        let post = sql.tx_write(|mut tx: sql.Tx| -> WriteOutcome<Message> {
+            provide { sql.InTx(tx.id()) } { post_message(tx,user,req,room,draft,pending)? }
         })?
-        let .Some(message) = post else { Trace.mark(.PolicyDenied); return forbidden() }
-        Trace.mark(.Committed)
-        if form_request(req) {
-            set_flash(flash_key(req),"Message sent")?
-            return http.Response.empty(303).with_header("Location","/chat/${room.id}")
+        let replayed = post is .Replayed(_)
+        let message = match post {
+            .Denied => { Trace.mark(.PolicyDenied); return forbidden() },
+            .Conflict => {
+                Trace.mark(.WriteConflict)
+                return http.Response.error_json(409,"idempotency_conflict","The key was used for different input or the original message is unavailable")
+            },
+            .Created(saved) => saved.clone(),
+            .Replayed(original) => original.clone(),
         }
-        return http.Response.json(201,message)
+        Trace.mark(if replayed { .WriteReplayed } else { .Committed })
+        let response = if form_request(req) {
+            if !replayed { set_flash(flash_key(req),"Message sent")? }
+            http.Response.empty(303).with_header("Location","/chat/${room.id}")
+        } else { http.Response.json(201,message) }
+        if replayed { return response.with_header("Idempotency-Replayed","true") }
+        return response
     }
     forbidden()
 }

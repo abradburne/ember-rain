@@ -840,6 +840,10 @@
                   },
                   "body": {
                     "type": "string"
+                  },
+                  "_idempotency": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{16,128}$"
                   }
                 },
                 "required": [
@@ -884,16 +888,38 @@
                   ]
                 }
               }
+            },
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "Present and true on authorized replays.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
             }
           },
           "303": {
-            "description": "Native form redirect to the conversation"
+            "description": "Native form redirect to the conversation",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "Present and true on authorized replays.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or ambiguous idempotency key or headers"
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
             "description": "Origin, CSRF or authorization denied"
+          },
+          "409": {
+            "description": "Same key with different input or unavailable original result"
           },
           "422": {
             "description": "Invalid fields",
@@ -938,8 +964,19 @@
               "type": "string"
             },
             "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{16,128}$"
+            },
+            "description": "Optional. Reuse the same random key for the same account, room and trimmed body for up to 24 hours. Native forms send _idempotency instead."
           }
-        ]
+        ],
+        "x-rain-idempotency": true
       }
     },
     "/rooms/{id}/memberships": {

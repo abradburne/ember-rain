@@ -262,7 +262,7 @@ priv fn admit_credential(name: str, now: i64) -> bool needs { sql.Db } fails { s
     charge(fingerprint(name),minute,6)?
 }
 
-priv const WEB_VERSION: i64 = 3
+priv const WEB_VERSION: i64 = 4
 
 priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
     if sql.Db.dialect() is .Postgres {
@@ -273,7 +273,7 @@ priv fn runtime_version() -> i64 needs { sql.Db } fails { sql.Error } {
 
 priv fn runtime_ready() -> bool needs { sql.Db } fails { sql.Error } {
     if runtime_version()? != WEB_VERSION { return false }
-    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_recoveries,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash,rain_live WHERE 1=0".scalar<i64>()?
+    let _ = sql"SELECT count(*) FROM rain_access,rain_invites,rain_recoveries,rain_suspended,rain_attempts,rain_subscriptions,rain_pending,rain_flash,rain_live,rain_writes WHERE 1=0".scalar<i64>()?
     live_sequence()? >= 0 && content_ready()? && debug_ready()?
 }
 
@@ -306,6 +306,7 @@ priv fn runtime_report() -> str needs { sql.Db } fails { sql.Error } {
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
     infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
     access_schema()?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_writes(token TEXT PRIMARY KEY,account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,signature TEXT NOT NULL,result_id INTEGER NOT NULL,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_write_expiry ON rain_writes(expires)")?
     infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     live_schema()?
     activity_schema()?
@@ -812,7 +813,7 @@ priv const BROWSER: str = r####"<script>
     }
     return json(complete,{token:grant.token})
   }
-  window.Rain={multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
+  window.Rain={newWriteKey:()=>crypto.randomUUID(),multipart,upload,page:JSON.parse(initial.textContent),visit,fragment,seedFragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()
@@ -861,6 +862,100 @@ pub fn form_value(pairs: [(str,str)], name: str) -> Option<str> {
     found
 }
 
+/// A native form keeps its key on a transport retry. Generate a new field for
+/// each fresh form. The CSRF token is still required and validated separately.
+pub fn write_field() -> Markup needs { std.sys.Random } fails { sql.Error } {
+    hidden_field("_idempotency",nonce()?)
+}
+
+priv fn write_key(req: http.Request) -> Option<str> {
+    let key: Option<str> = .None
+    if (try http.header_in(req.rx.view_of(),req.head().headers,"idempotency-key")).is_ok() {
+        let .Some(header) = req.header("idempotency-key") else { return .None }
+        key = .Some(header.clone())
+    }
+    if form_request(req) {
+        for pair in form_fields(req) {
+            if pair.0 != "_idempotency" { continue }
+            if key.is_some() { return .None }
+            key = .Some(pair.1.clone())
+        }
+    }
+    let .Some(raw) = key else { return .Some("") }
+    if raw.len() < 16 || raw.len() > 128 || write_operation(req).is_none() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return .None }
+    }
+    .Some(raw.clone())
+}
+
+@derive(Copy)
+pub struct WriteResult<T> { pub id: i64, pub value: T }
+@derive(Copy)
+pub enum WriteOutcome<T> { Created(T), Replayed(T), Conflict, Denied }
+
+@derive(sql.Row)
+priv struct WriteReceipt { signature: str, result_id: i64 }
+
+/// Call inside sql.tx_write with sql.InTx after locking and authorizing the
+/// resource. The canonical input must bind every effect, including path IDs.
+/// The callback must keep all effects in this transaction and return a stable,
+/// positive result id. The replay callback must reauthorize and reload that
+/// id. Returning None prevents a deleted or changed result from being resent.
+@inline
+pub fn write_once<T>(
+    tx: sql.Tx, actor: Principal, req: http.Request, canonical: str,
+    create: || -> WriteResult<T> from { create } fails E,
+    reload: |i64| -> Option<T> from { reload } fails E,
+) -> WriteOutcome<T> needs { Cookies, sql.Db, std.sys.Clock } fails { sql.Error, E } {
+    let raw = write_key(req) ?? fail sql.Error.Usage
+    let token = ""
+    if !raw.is_empty() {
+        let operation = write_operation(req) ?? fail sql.Error.Usage
+        let account = actor.id
+        let now = web_now()
+        let session = fingerprint(session_key(req))
+        // Both built-in session providers use these revocable grants. Recheck
+        // after waiting for the application lock, in the caller's transaction.
+        let grant = if sql.Db.dialect() is .Postgres {
+            // Take account and grant locks in operator order. Shared locks let
+            // independent writes proceed while serializing grant revocation.
+            tx.scalar_opt<i64>(sql"SELECT a.id FROM rain_accounts a JOIN rain_access t ON a.id=t.account_id WHERE a.id=$account AND t.token=$session AND t.expires>$now AND t.seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$account) FOR KEY SHARE OF a,t")?
+        } else {
+            tx.scalar_opt<i64>(sql"SELECT account_id FROM rain_access WHERE token=$session AND account_id=$account AND expires>$now AND seen_at>$now-1800 AND NOT EXISTS (SELECT 1 FROM rain_suspended WHERE account_id=$account)")?
+        }
+        if grant.is_none() { return .Denied }
+        token = fingerprint("rain/write/key/$account/$operation/$raw")
+        let signature = fingerprint("rain/write/input/$account/$operation/$raw/$canonical")
+        let expires = now+86400
+        // A losing UPSERT waits for the winner and locks its receipt until
+        // our transaction ends. A rollback leaves no claim to strand a retry.
+        let won = tx.exec(sql"INSERT INTO rain_writes(token,account_id,signature,result_id,expires) VALUES($token,$account,$signature,0,$expires) ON CONFLICT(token) DO UPDATE SET signature=excluded.signature,result_id=0,expires=excluded.expires WHERE rain_writes.expires<=$now")?
+        if won == 0 {
+            let row = tx.query_one<WriteReceipt>(sql"SELECT signature,result_id FROM rain_writes WHERE token=$token AND account_id=$account")?
+            if row.signature != signature || row.result_id < 1 { return .Conflict }
+            let .Some(value) = reload(row.result_id)? else { return .Conflict }
+            return .Replayed(value)
+        }
+        if won != 1 { fail sql.Error.Internal }
+    }
+    let result = create()?
+    if result.id < 1 { fail sql.Error.Usage }
+    if !token.is_empty() {
+        let id = result.id
+        if tx.exec(sql"UPDATE rain_writes SET result_id=$id WHERE token=$token AND result_id=0")? != 1 { fail sql.Error.Internal }
+    }
+    .Created(result.value)
+}
+
+/// Run from a maintenance job. Expiry is enforced even between sweeps.
+/// True means a full batch was removed, so enqueue another pass. Recheck
+/// expiry when deleting so a concurrent renewal cannot be lost.
+pub fn prune_writes(now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM rain_writes WHERE expires<=$now AND token IN (SELECT token FROM rain_writes WHERE expires<=$now ORDER BY expires LIMIT 1000)".exec()? == 1000
+}
+
 // The HTTP parser validates line framing. Search only the remaining field
 // lines after the first value so no second interpretation reaches policy.
 priv fn repeated_header(req: http.Request, name: str) -> bool {
@@ -879,7 +974,7 @@ priv fn ambiguous_request(req: http.Request) -> bool {
         return repeated_header(req,"origin") || repeated_header(req,"upgrade") || repeated_header(req,"sec-websocket-key") || repeated_header(req,"sec-websocket-version")
     }
     if req.method() == .Get || req.method() == .Head { return false }
-    repeated_header(req,"origin") || repeated_header(req,"content-type") || repeated_header(req,"x-csrf-token") || repeated_header(req,"x-rain-upload") || repeated_header(req,"upload-offset") || repeated_header(req,"x-rain-filename")
+    repeated_header(req,"origin") || repeated_header(req,"content-type") || repeated_header(req,"x-csrf-token") || repeated_header(req,"x-rain-upload") || repeated_header(req,"upload-offset") || repeated_header(req,"x-rain-filename") || repeated_header(req,"idempotency-key")
 }
 
 priv fn invalid_headers() -> http.Response {
@@ -1153,6 +1248,10 @@ priv fn web_reply(req: http.Request, token: str, registration: str) -> http.Resp
 {
     if !csrf_valid(req,token) { Trace.mark(.CsrfDenied); return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
     Trace.mark(if req.method() == .Get || req.method() == .Head { .CsrfSkipped } else { .CsrfPassed })
+    if req.method() != .Get && req.method() != .Head && write_key(req).is_none() {
+        Trace.mark(.WriteKeyInvalid)
+        return http.Response.error_json(400,"idempotency_key","Send one optional key on an enabled operation, using 16 to 128 letters, digits, underscores or hyphens")
+    }
     if web_before(req) is .Some(early) { Trace.mark(.MiddlewareDenied); return early }
     let route = req.route_id()
     if route == 900006 { return csrf_reply(req,token)? }
@@ -1794,6 +1893,21 @@ test "session lifecycle is enforced for database and encrypted cookies" {
     }
 }
 
+test "runtime 4 installs write receipts once on existing runtime 3 databases" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Writer")?
+        sql.exec_script("DROP TABLE rain_writes; DELETE FROM rain_runtime; INSERT INTO rain_runtime(version) VALUES(3)")?
+        assert !runtime_ready()?
+        install_runtime()?
+        install_runtime()?
+        assert runtime_ready()?
+        assert runtime_version()? == WEB_VERSION
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+        assert as_user(cookie,.Get,"/auth/me").status == 200
+    }
+}
+
 test "runtime 3 upgrades an existing account without replaying application backfill" {
     provide { WebTests } {
         install_runtime()?
@@ -1803,7 +1917,7 @@ test "runtime 3 upgrades an existing account without replaying application backf
         install_runtime()?
         install_runtime()?
         assert runtime_ready()?
-        assert runtime_version()? == 3
+        assert runtime_version()? == WEB_VERSION
         assert sql"SELECT count(*) FROM rain_recoveries".scalar<i64>()? == 0
         assert as_user(cookie,.Get,"/auth/me").status == 200
     }
@@ -2190,7 +2304,7 @@ test "security fields are singletons before middleware and logout" {
         let token = csrf_token(raw,"")
         let twice = http.TestReq.new(.Get,"/auth/me").header("Cookie",cookie).header("coOkie","another=value")
         assert http.call_req(twice).status == 400
-        for field in ["Origin","Content-Type","X-CSRF-Token","X-Rain-Upload","Upload-Offset","X-Rain-Filename"] {
+        for field in ["Origin","Content-Type","X-CSRF-Token","X-Rain-Upload","Upload-Offset","X-Rain-Filename","Idempotency-Key"] {
             let req = http.TestReq.new(.Post,"/auth/logout").header("Cookie",cookie).header(field,"value")
             let res = http.call_req(req.header(std.text.lower(field),"value"))
             assert res.status == 400

@@ -1,0 +1,162 @@
+namespace app
+
+priv fn send_keyed(cookie: str, key: str, body: str, path: str = "/messages") -> http.TestRes needs { http.App } {
+    let csrf = csrf_token(cookie_value(cookie,"rain_session"),"")
+    let req = http.TestReq.new(.Post,path).header("Cookie",cookie).header("X-CSRF-Token",csrf)
+    http.call_req(req.header("Content-Type","application/json").header("Idempotency-Key",key).body_text(body))
+}
+
+test "a lost message response can be retried without duplicating any effects" {
+    provide { WebTests } {
+        install_runtime()?
+        let writer = test_session("Writer")?
+        let _ = test_session("Reader")?
+        assert as_user(writer,.Post,"/rooms",r#"{"name":"Private","visibility":"closed","user_ids":[2]}"#).status == 201
+        let key = "lost-request-001"
+        let body = r#"{"room_id":1,"body":"Hi @Reader"}"#
+        let first = send_keyed(writer,key,body)
+        assert first.status == 201
+        assert first.header("Idempotency-Replayed").is_none()
+        let seq = live_sequence()?
+        let again = send_keyed(writer,key,r#"{"body":"  Hi @Reader  ","room_id":1}"#)
+        assert again.status == 201
+        assert again.header("Idempotency-Replayed") == .Some("true")
+        assert again.body_text()? == first.body_text()?
+        assert list_messages()?.len() == 1
+        assert live_sequence()? == seq
+        assert sql"SELECT count(*) FROM rain_jobs WHERE queue='chat'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM rain_pending WHERE account_id=2 AND alert=1".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM rain_writes WHERE result_id=1 AND length(signature)=64 AND length(token)=64".scalar<i64>()? == 1
+        let changed = send_keyed(writer,key,r#"{"room_id":1,"body":"changed"}"#)
+        assert changed.status == 409
+        assert changed.body_text()?.contains("idempotency_conflict")
+        assert !changed.body_text()?.contains("Reader") && !changed.body_text()?.contains(key)
+        assert live_sequence()? == seq
+        assert send_keyed(writer,"new-intention-01",body).status == 201
+        assert as_user(writer,.Post,"/messages",body).status == 201
+        assert as_user(writer,.Post,"/messages",body).status == 201
+        assert list_messages()?.len() == 4
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 2
+    }
+}
+
+test "write receipts bind room and account and cannot restore revoked access" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("Owner")?
+        let guest = test_session("Guest")?
+        let _ = test_session("Later")?
+        assert as_user(owner,.Post,"/rooms",r#"{"name":"Private","visibility":"closed","user_ids":[2]}"#).status == 201
+        assert as_user(owner,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        let key = "account-scope-01"
+        let body = r#"{"room_id":1,"body":"confidential"}"#
+        assert send_keyed(guest,key,body).status == 201
+        assert send_keyed(guest,key,r#"{"room_id":2,"body":"confidential"}"#).status == 409
+        let other = send_keyed(owner,key,body)
+        assert other.status == 201 && other.header("Idempotency-Replayed").is_none()
+        assert list_messages()?.len() == 2
+        assert as_user(owner,.Put,"/rooms/1",r#"{"name":"Private","visibility":"closed","user_ids":[3]}"#).status == 200
+        let denied = send_keyed(guest,key,body)
+        assert denied.status == 403 && !denied.body_text()?.contains("confidential")
+        assert send_keyed(guest,key,r#"{"room_id":1,"body":"changed"}"#).status == 403
+        assert as_user(owner,.Post,"/auth/logout").status == 204
+        assert send_keyed(owner,key,body).status == 401
+        assert list_messages()?.len() == 2
+    }
+}
+
+test "a rollback or invalid draft leaves no claim and a changed result stays private" {
+    provide { WebTests } {
+        install_runtime()?
+        let writer = test_session("Writer")?
+        assert as_user(writer,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        let key = "rollback-example"
+        let body = r#"{"room_id":1,"body":"first post"}"#
+        assert send_keyed(writer,key,r#"{"room_id":1,"body":" "}"#).status == 422
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+        sql.exec_script("CREATE TRIGGER reject_receipt BEFORE UPDATE ON rain_writes BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        let seq = live_sequence()?
+        assert send_keyed(writer,key,body).status >= 400
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+        assert list_messages()?.is_empty()
+        assert sql"SELECT count(*) FROM rain_jobs".scalar<i64>()? == 0
+        assert live_sequence()? == seq
+        sql.exec_script("DROP TRIGGER reject_receipt")?
+        assert send_keyed(writer,key,body).status == 201
+        let _ = sql"UPDATE messages SET body='redaction'".exec()?
+        let result = send_keyed(writer,key,body)
+        assert result.status == 409 && !result.body_text()?.contains("redaction")
+        assert list_messages()?.len() == 1
+    }
+}
+
+test "native form retries share the receipt and reject duplicate, mixed and malformed keys" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Writer")?
+        assert as_user(cookie,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        let key = "retry-native-form"
+        let body = r#"{"room_id":1,"body":"test"}"#
+        let csrf = csrf_token(cookie_value(cookie,"rain_session"),"")
+        let form = "_csrf=$csrf&room_id=1&body=test&_idempotency=$key"
+        for i in 0..2 {
+            let req = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+            let result = http.call_req(req.body_text(form))
+            assert result.status == 303 && result.header("Location") == .Some("/chat/1")
+            assert result.header("Idempotency-Replayed").is_some() == (i == 1)
+        }
+        let duplicate = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+        assert http.call_req(duplicate.body_text("$form&_idempotency=$key")).status == 400
+        let mixed = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("Content-Type","application/x-www-form-urlencoded")
+        assert http.call_req(mixed.header("Idempotency-Key",key).body_text(form)).status == 400
+        let missing = http.TestReq.new(.Post,"/messages").header("Cookie",cookie).header("Idempotency-Key",key)
+        assert http.call_req(missing.header("Content-Type","application/json").body_text(body)).status == 403
+        for bad in ["","short","contains spaces!","invalid-character!","abcdefghijklmnop,abcdefghijklmnop"] {
+            assert send_keyed(cookie,bad,body).status == 400
+        }
+        assert send_keyed(cookie,key,body,"/rooms").status == 400
+        let replay = send_keyed(cookie,key,body)
+        assert replay.status == 201 && replay.header("Idempotency-Replayed") == .Some("true")
+        assert list_messages()?.len() == 1
+    }
+}
+
+test "write receipts expire at the boundary and renewal survives pruning" {
+    provide { WebTests } {
+        install_runtime()?
+        let cookie = test_session("Writer")?
+        assert as_user(cookie,.Post,"/rooms",r#"{"name":"Lobby","visibility":"open"}"#).status == 201
+        let body = r#"{"room_id":1,"body":"test"}"#
+        let key = "expiry-boundary-1"
+        assert send_keyed(cookie,key,body).status == 201
+        let now = web_now()
+        assert sql"SELECT expires FROM rain_writes".scalar<i64>()? == now+86400
+        let _ = sql"UPDATE rain_writes SET expires=$now".exec()?
+        let fresh = send_keyed(cookie,key,r#"{"room_id":1,"body":"new"}"#)
+        assert fresh.status == 201 && fresh.header("Idempotency-Replayed").is_none()
+        assert !prune_writes(now)?
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 1
+        assert !prune_writes(now+86400)?
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+        assert list_messages()?.len() == 2
+    }
+}
+
+test "maintenance drains expired write receipts in bounded transactions" {
+    provide { WebTests } {
+        install_runtime()?
+        let _ = test_session("Writer")?
+        sql.tx_write(|mut tx: sql.Tx| {
+            for i in 0..1001 {
+                let key = std.text.show(i)
+                let _ = tx.exec(sql"INSERT INTO rain_writes(token,account_id,signature,result_id,expires) VALUES($key,1,'fixture',1,1)")?
+            }
+        })?
+        assert schedule_tick(schedules()[0],7200)?
+        assert run_one("maintenance",7200)?.completed
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 1
+        assert run_one("maintenance",7200)?.completed
+        assert sql"SELECT count(*) FROM rain_writes".scalar<i64>()? == 0
+        assert run_one("maintenance",7200)?.id == 0
+    }
+}

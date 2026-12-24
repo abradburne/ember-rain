@@ -195,7 +195,7 @@ priv fn append_view_empty(mut html: http.HtmlBuf, v_hint: str, v_title: str) {
 }
 
 priv fn view_layout(v_content: Markup, v_flash: str, v_runtime: Markup, v_title: str) -> Markup {
-    let html = http.HtmlBuf.with_capacity(19321u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
+    let html = http.HtmlBuf.with_capacity(20545u64 + v_title.len() + v_flash.len() + v_content.html.len() + v_runtime.html.len())
     append_view_layout(mut html, v_content, v_flash, v_runtime, v_title)
     Markup { html:html.finish().into_str() }
 }
@@ -243,9 +243,12 @@ function warn(error){
     n.append(' ',copy)
   }
 }
-async function api(path,data,method='POST'){
-  const csrf=data?(await api('auth/csrf')).token:''
-  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+async function api(path,data,method='POST',writeKey){
+  // Tie message retries to this page's session even if another tab switches accounts.
+  const csrf=writeKey?$('#compose [name=_csrf]').value:data?(await api('auth/csrf')).token:''
+  const headers={'X-CSRF-Token':csrf,'Content-Type':'application/json'}
+  if(writeKey)headers['Idempotency-Key']=writeKey
+  const res=await fetch('/'+path,data?{method,headers,body:JSON.stringify(data),signal:writeKey?AbortSignal.timeout(15000):undefined}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
@@ -426,7 +429,7 @@ document.addEventListener('rain:render',event=>{
   const id=page.props.room_id
   if(id===room){refresh().catch(warn);return}
   version++;displayed=boundary=0;$('#alerts').open=false
-  room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
+  clearAttempt();room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   const incoming=new DOMParser().parseFromString(page.html,'text/html')
   feed.replaceChildren(...incoming.querySelector('#feed').childNodes)
   seedFeed(page)
@@ -505,7 +508,7 @@ async function paintRooms(retry=true){
   if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
   if(!rooms.some(x=>x.id===room)){
-    room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
+    clearAttempt();room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
   }
   $('#compose [name=room_id]').value=room
   if(location.pathname.startsWith('/chat/')&&location.pathname!=='/chat/'+room)history.replaceState(null,'',room?'/chat/'+room:'/')
@@ -612,13 +615,32 @@ async function paintRooms(retry=true){
   }
   requestAnimationFrame(()=>acknowledge())
 }
+// A lost response keeps only this draft's key in memory. Never resubmit on
+// reconnect or mistake a failed refresh for a failed write.
+const sendButton=$('#compose button[type=submit]')
+let attempt=null
+function clearAttempt(){
+  attempt=null;box.readOnly=false;sendButton.textContent='Send ↑'
+}
+box.oninput=()=>{if(attempt&&!box.readOnly&&box.value.trim()!==attempt.body)clearAttempt()}
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
 $('#compose').onsubmit=async e=>{
   e.preventDefault();const body=box.value.trim(),to=room
-  if(!body||box.disabled)return
-  box.value=''
-  try{await api('messages',{room_id:room,body});if(room===to){windowCursor='';windowChanged=true}$('#notice').textContent='';last='';await refresh()}
-  catch(err){if(room===to)box.value=body;warn(err)}
+  if(!body||box.disabled||box.readOnly)return
+  if(!attempt||attempt.to!==to||attempt.body!==body)attempt={to,body,key:Rain.newWriteKey(),started:Date.now()}
+  if(Date.now()-attempt.started>=86340000){warn(Error('Retry window expired. Check the conversation before composing again.'));return}
+  const sent=attempt
+  box.readOnly=true;sendButton.textContent='Sending…'
+  try{await api('messages',{room_id:to,body},'POST',sent.key)}
+  catch(err){
+    if(sent!==attempt)return
+    box.readOnly=false;sendButton.textContent='Retry ↑'
+    warn(err.status?err:Error('Delivery uncertain. Retry this message without editing it.'))
+    return
+  }
+  if(sent!==attempt)return
+  clearAttempt();box.value='';windowCursor='';windowChanged=true;$('#notice').textContent='';last=''
+  refresh().catch(warn)
 }
 box.disabled=true
 seedFeed(Rain.page)
@@ -863,6 +885,13 @@ priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_endpoint(http.get_route("/attachments/{id}/preview").with_max_body(65536),1000028)?
     b.add_endpoint(http.post_route("/rooms/{id}/uploads/resume").with_max_body(65536),1000029)?
     b.add_endpoint(http.post_route("/rooms/{id}/uploads/part").with_max_body(PART_BYTES),1000030)?
+}
+
+priv fn write_operation(req: http.Request) -> Option<str> {
+    if req.method() != .Post { return .None }
+    let path = req.route_pattern() ?? return .None
+    if path == "/messages" { return .Some("create_messages") }
+    .None
 }
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
@@ -1706,6 +1735,10 @@ priv fn web_contract() -> str { r#####"{
                   },
                   "body": {
                     "type": "string"
+                  },
+                  "_idempotency": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{16,128}$"
                   }
                 },
                 "required": [
@@ -1750,16 +1783,38 @@ priv fn web_contract() -> str { r#####"{
                   ]
                 }
               }
+            },
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "Present and true on authorized replays.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
             }
           },
           "303": {
-            "description": "Native form redirect to the conversation"
+            "description": "Native form redirect to the conversation",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "Present and true on authorized replays.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or ambiguous idempotency key or headers"
           },
           "401": {
             "description": "Sign in required or invalid credentials"
           },
           "403": {
             "description": "Origin, CSRF or authorization denied"
+          },
+          "409": {
+            "description": "Same key with different input or unavailable original result"
           },
           "422": {
             "description": "Invalid fields",
@@ -1804,8 +1859,19 @@ priv fn web_contract() -> str { r#####"{
               "type": "string"
             },
             "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{16,128}$"
+            },
+            "description": "Optional. Reuse the same random key for the same account, room and trimmed body for up to 24 hours. Native forms send _idempotency instead."
           }
-        ]
+        ],
+        "x-rain-idempotency": true
       }
     },
     "/rooms/{id}/memberships": {
@@ -3267,6 +3333,6 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-UAxbLQdupmfkXmJRC4oaLz7jcMRMkYYFLMAOCibsAM8=' 'sha256-IwtPKOacxAP/jAWWH9RdtZs1rqCcOEyVX/jK6s8jGR4='; script-src-attr 'none'"
+priv const VIEW_POLICY: str = "base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self' 'sha256-9P0mbTmVU40SstWhI8dMYU97WoTp826A0QxQGkD3HnE=' 'sha256-HILO1FP4x5MuyNkZ6WImAToQLcOE1T6KWnC0iw2cUKo='; script-src-attr 'none'"
 
-priv const VIEW_VERSION: str = "3ed5e885247c513f4c7473414ff8ee4592cb3b264ef53c99039238f199ecd530"
+priv const VIEW_VERSION: str = "c1953c8dcacb97da30da7fb915841f1ce99f6a9735c696c433d2f01023c13488"

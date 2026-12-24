@@ -64,7 +64,7 @@ The sidebar counts unread messages. Orange badges, the notification list and the
 
 ## Web clients and sessions
 
-Back up the database and drain old listeners before `rain migrate`. Check `rain status` for runtime 3 with ready true. The upgrade from 2 adds recovery fingerprints and preserves accounts. Production now uses `__Host-rain_session` and `__Host-rain_csrf` behind HTTPS, so users sign in again. Changing the cookie name alone does not revoke old sessions. Run `rain access reset --all` while offline to invalidate all sessions, invitations and recovery codes if required. Sessions expire after 30 minutes idle or eight hours total. The default database session provider needs no application encryption key. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and active fingerprint in the configured database. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
+Back up the database and drain old listeners before `rain migrate`. Check `rain status` for runtime 4 with ready true. This installs write receipts and preserves accounts. Upgrading from 2 also adds recovery fingerprints. Production now uses `__Host-rain_session` and `__Host-rain_csrf` behind HTTPS, so users sign in again. Changing the cookie name alone does not revoke old sessions. Run `rain access reset --all` while offline to invalidate all sessions, invitations and recovery codes if required. Sessions expire after 30 minutes idle or eight hours total. The default database session provider needs no application encryption key. For the encrypted cookie provider use `RAIN_SESSION_STORE=cookie` with a dedicated random 32-byte secret encoded as 64 hex digits in `RAIN_SESSION_KEY`. It checks the account and active fingerprint in the configured database. Changing that key invalidates existing encrypted sessions. Keep secrets outside source control.
 
 ### Recover access
 
@@ -79,6 +79,25 @@ While signed out, select **Use a recovery code**. Submit the account name, code 
 Rain adds a Content-Security-Policy to HTML responses. It allows same-origin scripts and hashes compiled from static template scripts and the Rain browser helper. Regenerate after changing views/layout.rain. Use event listeners instead of inline HTML handlers.
 
 Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the public web.json. Check with `rain views --check` and `rain client --check`. The client exports api, paths and RainError. The enhanced browser forms and generated client obtain the token from GET /auth/csrf and send X-CSRF-Token on writes including sign-in, recovery and logout. Keep the same browser cookie jar. Sign-in clears the guest seed and logout clears both cookies. Refresh the token after authentication changes. The authenticated `/openapi.json` endpoint identifies the cookie used in this deployment. JSON writes require Content-Type application/json. Room and message validation can return field errors in the 422 response.
+
+## Retry a message after a lost response
+
+The composer keeps the same key in memory for an uncertain send. Choose Retry without editing the draft or changing rooms. A successful send clears the draft before the feed refreshes. Editing the message, switching rooms or reloading the page can start a new intent. Check the conversation first. Native forms carry a hidden `_idempotency` field.
+
+```ts
+import { api, newWriteKey } from './rain_client'
+
+const key = newWriteKey()
+const draft = { room_id: 7, body: 'Lunch?' }
+const send = () => api.create_messages(draft, key)
+await send()
+```
+
+Call the same `send()` again on a lost response only under the same account and within 24 hours. Each new message gets its own key. JSON clients can send one `Idempotency-Key` header with 16–128 ASCII letters, digits, underscores or hyphens. A replay returns the original message with 201 and `Idempotency-Replayed: true`. Native forms redirect with 303. The server rechecks session, CSRF and membership. A changed room or trimmed body under the same account and key, or an unavailable original result, returns 409. Never automatically retry a conflict under a fresh key.
+
+Run `rain context route create_messages` and see [Rain write receipts](https://github.com/abradburne/rain/blob/main/WRITES.md). The key is optional and applies only to text messages. Use the existing upload protocol for attachments. Housekeeping removes expired receipts in batches of 1,000 on the maintenance queue. Run `rain jobs health maintenance` to check worker coverage.
+
+For a two-listener race test, build with `rain build` and run `node bench/write-retries.mjs`. Add `--cookie` to use encrypted sessions. Add `--postgres` with PGUSER, PGPASSWORD and PGPORT configured for a disposable local PostgreSQL cluster whose test role can create databases. Each run uses a fresh database and removes it on exit. Set BENCH_CLIENTS from 2 to 128 to change the default of 32.
 
 ## Rendering
 

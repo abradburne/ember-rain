@@ -32,9 +32,12 @@ function warn(error){
     n.append(' ',copy)
   }
 }
-async function api(path,data,method='POST'){
-  const csrf=data?(await api('auth/csrf')).token:''
-  const res=await fetch('/'+path,data?{method,headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+async function api(path,data,method='POST',writeKey){
+  // Tie message retries to this page's session even if another tab switches accounts.
+  const csrf=writeKey?$('#compose [name=_csrf]').value:data?(await api('auth/csrf')).token:''
+  const headers={'X-CSRF-Token':csrf,'Content-Type':'application/json'}
+  if(writeKey)headers['Idempotency-Key']=writeKey
+  const res=await fetch('/'+path,data?{method,headers,body:JSON.stringify(data),signal:writeKey?AbortSignal.timeout(15000):undefined}:{cache:'no-store'})
   if(res.status===401){stopped=true;location.replace('/');throw Error('Sign in again')}
   if(res.status===204)return
   const value=await res.json()
@@ -215,7 +218,7 @@ document.addEventListener('rain:render',event=>{
   const id=page.props.room_id
   if(id===room){refresh().catch(warn);return}
   version++;displayed=boundary=0;$('#alerts').open=false
-  room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
+  clearAttempt();room=id; last='';box.disabled=true;box.value='';feed.replaceChildren()
   const incoming=new DOMParser().parseFromString(page.html,'text/html')
   feed.replaceChildren(...incoming.querySelector('#feed').childNodes)
   seedFeed(page)
@@ -294,7 +297,7 @@ async function paintRooms(retry=true){
   if(pendingFile&&!rooms.some(x=>x.id===pendingFile.to))uploader.hidePopover()
   if(editing&&modal.open&&!rooms.some(x=>x.id===editing.id))modal.close()
   if(!rooms.some(x=>x.id===room)){
-    room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
+    clearAttempt();room=rooms[0]?.id||0;last='';box.value='';box.disabled=true;feed.replaceChildren()
   }
   $('#compose [name=room_id]').value=room
   if(location.pathname.startsWith('/chat/')&&location.pathname!=='/chat/'+room)history.replaceState(null,'',room?'/chat/'+room:'/')
@@ -401,13 +404,32 @@ async function paintRooms(retry=true){
   }
   requestAnimationFrame(()=>acknowledge())
 }
+// A lost response keeps only this draft's key in memory. Never resubmit on
+// reconnect or mistake a failed refresh for a failed write.
+const sendButton=$('#compose button[type=submit]')
+let attempt=null
+function clearAttempt(){
+  attempt=null;box.readOnly=false;sendButton.textContent='Send ↑'
+}
+box.oninput=()=>{if(attempt&&!box.readOnly&&box.value.trim()!==attempt.body)clearAttempt()}
 box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#compose').requestSubmit()}}
 $('#compose').onsubmit=async e=>{
   e.preventDefault();const body=box.value.trim(),to=room
-  if(!body||box.disabled)return
-  box.value=''
-  try{await api('messages',{room_id:room,body});if(room===to){windowCursor='';windowChanged=true}$('#notice').textContent='';last='';await refresh()}
-  catch(err){if(room===to)box.value=body;warn(err)}
+  if(!body||box.disabled||box.readOnly)return
+  if(!attempt||attempt.to!==to||attempt.body!==body)attempt={to,body,key:Rain.newWriteKey(),started:Date.now()}
+  if(Date.now()-attempt.started>=86340000){warn(Error('Retry window expired. Check the conversation before composing again.'));return}
+  const sent=attempt
+  box.readOnly=true;sendButton.textContent='Sending…'
+  try{await api('messages',{room_id:to,body},'POST',sent.key)}
+  catch(err){
+    if(sent!==attempt)return
+    box.readOnly=false;sendButton.textContent='Retry ↑'
+    warn(err.status?err:Error('Delivery uncertain. Retry this message without editing it.'))
+    return
+  }
+  if(sent!==attempt)return
+  clearAttempt();box.value='';windowCursor='';windowChanged=true;$('#notice').textContent='';last=''
+  refresh().catch(warn)
 }
 box.disabled=true
 seedFeed(Rain.page)
