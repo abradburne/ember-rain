@@ -361,7 +361,25 @@ priv const BROWSER: str = r####"<script>
   })
   addEventListener('popstate',()=>visit(location.href,'none').catch(()=>location.reload()))
   const initial=document.getElementById('rain-initial')
-  window.Rain={page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
+  async function upload(file,{begin,complete,relay}) {
+    if(!file.size||file.size>2097152)throw Error('Choose a non-empty file up to 2 MiB.')
+    const post=async(path,data)=>{
+      const token=(await(await request('/auth/csrf')).json()).token
+      const headers={'X-CSRF-Token':token}
+      if(data===file){
+        headers['X-Rain-Filename']=encodeURIComponent(file.name)
+        headers['Content-Type']='application/octet-stream'
+      }else headers['Content-Type']='application/json'
+      return (await request(path,{method:'POST',headers,body:data===file?file:JSON.stringify(data)})).json()
+    }
+    const checksum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('')
+    const grant=await post(begin,{filename:file.name,byte_size:file.size,checksum})
+    if(!grant.url)return post(relay,file)
+    const result=await fetch(grant.url,{method:'PUT',body:file,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'application/octet-stream'}})
+    if(!result.ok)throw Error('Object upload failed')
+    return post(complete,{token:grant.token})
+  }
+  window.Rain={upload,page:JSON.parse(initial.textContent),visit,fragment,submit,announce}
   initial.remove()
   document.dispatchEvent(new Event('rain:ready'))
 })()
@@ -501,7 +519,7 @@ pub fn forbidden() -> http.Response { http.Response.error_json(403,"forbidden","
 priv fn unauthorized() -> http.Response { http.Response.error_json(401,"unauthenticated","Please sign in") }
 
 priv fn web_reply(req: http.Request, token: str) -> http.Response
-    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } fails { sql.Error }
+    needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } fails { sql.Error }
 {
     if !csrf_valid(req,token) { return http.Response.error_json(403,"csrf","Fetch /auth/csrf and send X-CSRF-Token") }
     if web_before(req) is .Some(early) { return early }
@@ -532,7 +550,7 @@ priv fn web_reply(req: http.Request, token: str) -> http.Response
     web_action(user,req)?
 }
 
-priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+priv fn guarded(req: http.Request, token: str) -> http.Response needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } {
     let response = web_reply(req, token) catch {
         sql.Error.UniqueViolation => http.Response.error_json(409,"unique","Already exists"),
         sql.Error.ForeignKeyViolation => http.Response.error_json(409,"reference","Missing parent or dependent records"),
@@ -708,7 +726,7 @@ priv fn probe() -> http.Response needs { sql.Db } {
     http.Response.text(503,"unavailable")
 }
 
-priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live, std.sys.Stdio } {
+priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live, std.sys.Stdio } {
     let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -795,7 +813,7 @@ priv fn dev_jobs(now: i64) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails 
     }
 }
 
-priv fn rain_serve(dev: bool, production: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+priv fn rain_serve(dev: bool, production: bool) needs { Storage, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
     let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://127.0.0.1:3000" }
     let host = "127.0.0.1:3000"
     if production {
@@ -824,7 +842,7 @@ priv fn rain_serve(dev: bool, production: bool) needs { sql.Db, std.sys.Net, std
     fail SessionConfigError.Invalid
 }
 
-priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { Storage, std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
     provide { LiveHub, RainStream(origin,host,production) } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,3000)?
@@ -851,7 +869,7 @@ priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) need
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Storage, Live } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
@@ -861,7 +879,7 @@ priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys
     }
 }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseSessions, LiveHub, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseStorage, DatabaseSessions, LiveHub, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
     let id = signup(name,nonce()?,"fixture")?

@@ -1,0 +1,20 @@
+namespace app
+
+// App-owned provider registry. Bind a custom Storage layer here before run_app.
+priv fn storage_app(args: Vec<str>, dev: bool, production: bool) -> u8
+    needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    let driver = std.sys.Env.var("RAIN_STORAGE") ?? "database"
+    if driver == "database" {
+        provide { DatabaseStorage } { return run_app(args,dev,production)? }
+    }
+    if driver == "s3" && s3_settings(production) is .Some(config) {
+        let local = config.endpoint.starts_with("http://127.0.0.1:")
+        let policy = http.ClientFetchConfig { allow_http:local,allow_private_ips:local }
+        provide { http.DnsLookup, http.ClientFetch(policy), S3Storage(config) } {
+            return run_app(args,dev,production)?
+        }
+    }
+    std.sys.Stdio.eprintln("Invalid RAIN_STORAGE or S3 configuration. Check rain content.")
+    1u8
+}

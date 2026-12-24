@@ -96,13 +96,13 @@ $('#sendFile').onclick=async()=>{
   const {file,to}=pendingFile
   sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
   try{
-    const token=(await api('auth/csrf')).token
-    const r=await fetch('/rooms/'+to+'/attachments',{method:'POST',headers:{'X-CSRF-Token':token,'X-Rain-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'},body:file})
-    if(!r.ok)throw Error((await r.json().catch(()=>null))?.message||'Could not send file')
-    await r.json();last='';await refresh()
+    const base='/rooms/'+to
+    await Rain.upload(file,{begin:base+'/uploads',complete:base+'/uploads/complete',relay:base+'/attachments'})
+    last='';await refresh()
   }catch(e){warn(e)}finally{sending=false}
 }
 
+feed.addEventListener('error',e=>{if(e.target.matches?.('.picture img'))e.target.closest('.picture').hidden=true},true)
 $('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return

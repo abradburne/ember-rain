@@ -29,7 +29,8 @@ priv fn database_error(_err: sql.Error) -> http.Response {
     http.Response.error_json(500, "database_error", "Query failed")
 }
 
-priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { Storage, sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !args.is_empty() && args[0] == "storage" { return storage_command(args)? }
     if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()?; seed_search()? }
     let before = applied_count()?
     let total = migrations().len()
@@ -82,7 +83,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires PostgreSQL or an absolute RAIN_DB and separate serve and jobs worker processes.")
             return 1u8
         }
-        if !args.is_empty() && args[0] != "jobs" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status" && args[0] != "ready" && args[0] != "metrics")) {
+        if !args.is_empty() && args[0] != "jobs" && args[0] != "storage" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status" && args[0] != "ready" && args[0] != "metrics")) {
             std.sys.Stdio.eprintln("Expected dev, serve, status, ready, metrics, migrate or jobs")
             return 1u8
         }
@@ -90,9 +91,9 @@ pub fn main() -> u8 {
             if url is .Some(value) {
                 let pool = sql.pg.Pool.open_url(value)?
                 defer pool.close()
-                provide { sql.pg.Pooled(pool) } { run_app(args,dev,production)? }
+                provide { sql.pg.Pooled(pool) } { storage_app(args,dev,production)? }
             } else {
-                provide { sql.sqlite.Open(path, .{}) } { run_app(args,dev,production)? }
+                provide { sql.sqlite.Open(path, .{}) } { storage_app(args,dev,production)? }
             }
         } catch {
             err => {

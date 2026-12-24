@@ -73,16 +73,33 @@ Use `rain deploy --check` for the checked-in Linux templates and `rain release` 
 
 ## Attachments and search
 
-Use **+** in the composer, drop a file onto the timeline or paste a file. Confirm the destination and filename before sending. One file creates one message. A draft in the text box stays separate. The server stores the file with the message transaction in SQLite or PostgreSQL. Existing conversations are indexed when you run `rain migrate`, even if `rain status` shows zero pending model migrations.
+Use **+** in the composer, drop a file onto the timeline or paste a file. Confirm the destination and filename before sending. One file creates one message. A draft in the text box stays separate. By default the message transaction saves the file in SQLite or PostgreSQL. With S3 it saves a reference to a verified private object. Existing conversations are indexed when you run `rain migrate`, even if `rain status` shows zero pending model migrations.
 
 Use **Search chats** or Cmd/Ctrl+K. Results include messages and filenames across your current rooms and directs. Selecting a result opens its conversation and highlights it when it is in the most recent 100 messages. Older matches remain readable in search. Use Clear to remove recent queries. File selection and search need JavaScript. The server renders download links for authenticated members, including without JavaScript.
 
 | Route | Contract |
 | --- | --- |
+| POST /rooms/{id}/uploads | Request an upload with filename, byte_size and lowercase hex SHA-256 checksum. An empty URL selects the relay. |
+| POST /rooms/{id}/uploads/complete | Exchange the token for one message after a direct PUT. |
+| GET /attachments/{id}/thumbnail or /preview | Request a private PNG at up to 240 or 800 pixels on the long edge. |
 | POST /rooms/{id}/attachments | Send 1 byte through 2 MiB as application/octet-stream. X-Rain-Filename is a percent-encoded UTF-8 basename. Returns a message. |
 | GET /attachments/{id} | Use the message ID. The server checks current membership before returning a binary download. |
 | POST /searches | Send `{"query":"project notes"}`. Returns up to 100 newest visible matches. Positive byte_size identifies files. |
 | GET /searches | Returns the current user's ten most recent distinct queries. |
 | DELETE /searches | Clears only the current user's search history. |
 
-The generated client exposes uploadAttachment, downloadAttachment, searchMessages, recentSearches and clearSearches. All mutations require CSRF. Files are stored in plaintext and served as downloads. There are no inline previews, virus scans or aggregate storage quotas. Use trusted test accounts and include the database in backups.
+The composer uses the [Rain storage contract](https://github.com/abradburne/rain/blob/main/STORAGE.md). Local development needs no bucket. For S3, configure the private bucket, credentials and browser CORS as described there. Run `rain migrate`, `rain storage check` and schedule `rain storage prune`. Back up both stores. All app mutations require CSRF. Membership is checked again at completion and on every image request, including cache hits. Originals download as attachments. There is no virus scanning or aggregate quota.
+
+Use the generated client with a signed-in session on a secure origin or localhost.
+
+```ts
+import { api, uploadFile } from "./rain_client"
+
+export function sendFile(room: number, file: File) {
+  return uploadFile(file, {
+    begin: body => api.beginAttachment(room, body),
+    complete: body => api.completeAttachment(room, body),
+    relay: body => api.uploadAttachment(room, body)
+  })
+}
+```

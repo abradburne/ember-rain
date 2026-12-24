@@ -68,3 +68,27 @@ test "history is per account, limited and deduplicated with newest first" {
         assert recent_searches(2)?.is_empty()
     }
 }
+
+test "revoked readers lose even cached image variants and upload grants" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let ada = test_session("Ada")?
+        let max = test_session("Max")?
+        assert as_user(ada,.Post,"/rooms",r#"{"name":"Pictures","visibility":"closed","user_ids":[2]}"#).status == 201
+        let img = image.Image { w:1,h:1,pixels:[0u8,0u8,255u8,255u8] }
+        let png = image.png_encode(img)?
+        let req = http.TestReq.new(.Post,"/rooms/1/attachments").header("Cookie",ada).header("X-CSRF-Token",csrf_token(cookie_value(ada,"rain_session"),""))
+        assert http.call_req(req.header("Content-Type","application/octet-stream").header("X-Rain-Filename","blue.png").body_bytes(png.view_of())).status == 201
+        assert as_user(max,.Get,"/attachments/1/thumbnail").status == 200
+        assert as_user(max,.Get,"/attachments/1/preview").status == 200
+        assert as_user(max,.Get,"/attachments/1/thumbnail").status == 200
+        assert sql"SELECT count(*) FROM rain_variants".scalar<i64>()? == 2
+        assert as_user(ada,.Put,"/rooms/1",r#"{"name":"Pictures","visibility":"closed","user_ids":[]}"#).status == 200
+        assert as_user(max,.Get,"/attachments/1/thumbnail").status == 403
+        assert as_user(max,.Get,"/attachments/1/preview").status == 403
+        assert as_user(max,.Post,"/rooms/1/uploads","{}").status == 403
+        assert as_user(max,.Post,"/rooms/1/uploads/complete","{}").status == 403
+        assert as_user(ada,.Get,"/attachments/1/thumbnail").status == 200
+    }
+}

@@ -1,0 +1,332 @@
+namespace app
+
+// Database adapters return inline bytes. External adapters return an opaque key.
+// Remote I/O happens outside the application write transaction.
+pub struct StorageSource { pub key: str = "", pub payload: Vec<u8> = [] }
+
+pub service Storage {
+    fn driver() -> str
+    fn write(key: str, bytes: [u8]) -> StorageSource fails { sql.Error }
+    fn fetch(key: str) -> Vec<u8> fails { sql.Error }
+    fn upload_url(key: str, size: i64) -> str fails { sql.Error }
+    fn remove(key: str) fails { sql.Error }
+}
+
+priv fn owned_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+pub layer DatabaseStorage: Storage {
+    fn driver() -> str { "database" }
+    fn write(_key: str, bytes: [u8]) -> StorageSource { StorageSource { payload:owned_bytes(bytes) } }
+    fn fetch(_key: str) -> Vec<u8> fails { sql.Error } { fail sql.Error.Usage }
+    fn upload_url(_key: str, _size: i64) -> str { "" }
+    fn remove(_key: str) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+pub struct S3Config {
+    pub endpoint: str, pub host: str, pub zone: str, pub bucket: str,
+    pub access: str, pub secret: str,
+}
+
+priv fn safe_component(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.starts_with(".") || value.ends_with(".") || value.contains("..") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn s3_settings(production: bool) -> Option<S3Config> needs { std.sys.Env } {
+    let endpoint = std.sys.Env.var("RAIN_S3_ENDPOINT") ?? return .None
+    let zone = std.sys.Env.var("RAIN_S3_REGION") ?? "us-east-1"
+    let bucket = std.sys.Env.var("RAIN_S3_BUCKET") ?? return .None
+    let access = std.sys.Env.var("RAIN_S3_ACCESS_KEY") ?? return .None
+    let secret = std.sys.Env.var("RAIN_S3_SECRET_KEY") ?? return .None
+    if !safe_component(zone) || !safe_component(bucket) || !safe_component(access) || secret.is_empty() || std.text.lower(endpoint) != endpoint { return .None }
+    let local = !production && endpoint.starts_with("http://127.0.0.1:")
+    let host = origin_host(if local { endpoint.replace("http://","https://") } else { endpoint }) ?? return .None
+    .Some(S3Config {endpoint,host,zone,bucket,access,secret})
+}
+
+// SigV4 path-style requests. Keys are framework-generated ASCII paths.
+// Sign content-length on browser PUTs so an upload grant has a fixed size.
+priv fn signed_object(c: S3Config, method: str, key: str, size: i64, stamp: str) -> str fails { sql.Error } {
+    for part in key.split("/") { if !safe_component(part) { fail sql.Error.Usage } }
+    let date = stamp[0..8].clone()
+    let zone = c.zone.clone()
+    let host = c.host.clone()
+    let path = "/${c.bucket}/$key"
+    let scope = "$date/$zone/s3/aws4_request"
+    let credential = "${c.access}/$scope".replace("/","%2F")
+    let headers = if size > 0 { "content-length:$size\nhost:$host\n" } else { "host:$host\n" }
+    let names = if size > 0 { "content-length;host" } else { "host" }
+    let encoded = names.replace(";","%3B")
+    let query = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=$credential&X-Amz-Date=$stamp&X-Amz-Expires=300&X-Amz-SignedHeaders=$encoded"
+    let canonical = "$method\n$path\n$query\n$headers\n$names\nUNSIGNED-PAYLOAD"
+    let hash = std.enc.hex_32(std.crypto.sha256(canonical))
+    let sign = "AWS4-HMAC-SHA256\n$stamp\n$scope\n$hash"
+    let day = std.crypto.hmac_sha256("AWS4${c.secret}",date)
+    let area = std.crypto.hmac_sha256(day,zone)
+    let service_key = std.crypto.hmac_sha256(area,"s3")
+    let signing_key = std.crypto.hmac_sha256(service_key,"aws4_request")
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(signing_key,sign))
+    "${c.endpoint}$path?$query&X-Amz-Signature=$signature"
+}
+
+priv fn aws_stamp() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()),"%Y%m%dT%H%M%SZ")
+}
+
+priv fn object_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { sql.Error } {
+    let res = http.Client.execute(req) ?? fail sql.Error.Connection
+    if !res.is_ok() { fail sql.Error.Connection }
+    res
+}
+
+pub layer S3Storage(config: S3Config): Storage needs { std.sys.Clock, http.Client } {
+    fn driver() -> str { "s3" }
+    fn upload_url(key: str, size: i64) -> str fails { sql.Error } {
+        signed_object(config,"PUT",key,size,aws_stamp())?
+    }
+    fn write(key: str, bytes: [u8]) -> StorageSource fails { sql.Error } {
+        let url = signed_object(config,"PUT",key,bytes.len.to_i64(),aws_stamp())?
+        let _ = object_request(http.ClientRequest.put(url).with_bytes_body(owned_bytes(bytes)).with_max_response_bytes(65536))?
+        StorageSource { key:key.clone() }
+    }
+    fn fetch(key: str) -> Vec<u8> fails { sql.Error } {
+        let url = signed_object(config,"GET",key,0,aws_stamp())?
+        let res = object_request(http.ClientRequest.get(url).with_max_response_bytes(UPLOAD_LIMIT))?
+        res.body
+    }
+    fn remove(key: str) fails { sql.Error } {
+        let url = signed_object(config,"DELETE",key,0,aws_stamp())?
+        let _ = object_request(http.ClientRequest.delete(url).with_max_response_bytes(65536))?
+    }
+}
+
+priv fn storage_schema() needs { sql.Db } fails { sql.Error } {
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_objects(space TEXT NOT NULL,record_id INTEGER NOT NULL,driver TEXT NOT NULL,object_key TEXT UNIQUE NOT NULL,PRIMARY KEY(space,record_id)); CREATE TABLE IF NOT EXISTS rain_uploads(token TEXT PRIMARY KEY,driver TEXT NOT NULL,space TEXT NOT NULL,account_id INTEGER NOT NULL,scope_id INTEGER NOT NULL,filename TEXT NOT NULL,byte_size INTEGER NOT NULL,checksum TEXT NOT NULL,expires INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_gc(object_key TEXT PRIMARY KEY,driver TEXT NOT NULL,due INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_gc_due ON rain_gc(driver,due)")?
+    let binary = if sql.Db.dialect() is .Postgres { "BYTEA" } else { "BLOB" }
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_variants(space TEXT NOT NULL,record_id INTEGER NOT NULL,checksum TEXT NOT NULL,variant TEXT NOT NULL,payload $binary NOT NULL,PRIMARY KEY(space,record_id,variant))")?
+}
+
+@derive(std.Json)
+pub struct UploadRequest { pub filename: str, pub byte_size: i64, pub checksum: str }
+
+@derive(std.Json)
+pub struct UploadGrant { pub driver: str, pub token: str, pub url: str, pub expires: i64 }
+
+priv fn track_object(key: str, due: i64) needs { sql.Db, Storage } fails { sql.Error } {
+    let driver = Storage.driver()
+    let _ = sql"INSERT INTO rain_gc(object_key,driver,due) VALUES($key,$driver,$due)".exec()?
+}
+
+pub fn begin_upload(space: str, account: i64, scope: i64, input: UploadRequest) -> Option<UploadGrant>
+    needs { sql.Db, Storage, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    let name = input.filename.clone()
+    let size = input.byte_size
+    let hash = input.checksum.clone()
+    if account <= 0 || scope <= 0 || space.is_empty() || !valid_filename(name) || size < 1 || size > UPLOAD_LIMIT.to_i64() || hash.len() != 64 { return .None }
+    let digest = std.enc.hex_decode_vec(hash) ?? return .None
+    if std.enc.hex_str(digest) != hash { return .None }
+    let driver = Storage.driver()
+    let token = nonce()?
+    let key = "rain/incoming/$token"
+    let url = Storage.upload_url(key,size)?
+    if url.is_empty() { return .Some(UploadGrant { driver,token:"",url:"",expires:0 }) }
+    let expires = job_clock()+300
+    track_object(key,expires+3600)?
+    let _ = sql"INSERT INTO rain_uploads(token,driver,space,account_id,scope_id,filename,byte_size,checksum,expires) VALUES($token,$driver,$space,$account,$scope,$name,$size,$hash,$expires)".exec()?
+    .Some(UploadGrant { driver,token,url,expires })
+}
+
+pub struct PendingFile {
+    pub filename: str, priv source: StorageSource, priv size: i64, priv checksum: str,
+    priv driver: str, priv token: str = "",
+}
+
+pub fn prepare_file(name: str, bytes: [u8]) -> PendingFile needs { sql.Db, Storage, std.sys.Random, std.sys.Clock } fails { sql.Error } {
+    if !valid_filename(name) || bytes.len == 0 || bytes.len > UPLOAD_LIMIT { fail sql.Error.Usage }
+    let driver = Storage.driver()
+    let key = "rain/files/${nonce()?}"
+    if driver != "database" { track_object(key,job_clock()+3600)? }
+    let source = Storage.write(key,bytes)?
+    if (driver == "database" && !source.key.is_empty()) || (driver != "database" && source.key != key) { fail sql.Error.Usage }
+    PendingFile { filename:name.clone(),source,driver,size:bytes.len.to_i64(),checksum:std.enc.hex_32(std.crypto.sha256(bytes)) }
+}
+
+@derive(sql.Row)
+priv struct Ticket { filename: str, byte_size: i64, checksum: str }
+
+pub fn verify_upload(space: str, account: i64, scope: i64, token: str) -> Option<PendingFile>
+    needs { sql.Db, Storage, std.sys.Random, std.sys.Clock } fails { sql.Error }
+{
+    let now = job_clock()
+    let driver = Storage.driver()
+    let .Some(ticket) = sql"SELECT filename,byte_size,checksum FROM rain_uploads WHERE token=$token AND driver=$driver AND account_id=$account AND space=$space AND scope_id=$scope AND expires>$now".query_opt<Ticket>()? else { return .None }
+    let bytes = Storage.fetch("rain/incoming/$token") ?? return .None
+    if bytes.len().to_i64() != ticket.byte_size || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != ticket.checksum { return .None }
+    let file = prepare_file(ticket.filename,bytes.view_of())?
+    file.token = token.clone()
+    .Some(move file)
+}
+
+// Call inside the transaction creating the parent. The ticket and GC reservation
+// are consumed only if the record, file metadata and application work all commit.
+pub fn attach(space: str, id: i64, file: PendingFile) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if space.is_empty() || id <= 0 { fail sql.Error.Usage }
+    let token = file.token.clone()
+    let now = job_clock()
+    if !token.is_empty() && sql"DELETE FROM rain_uploads WHERE token=$token AND space=$space AND expires>$now".exec()? != 1 { fail sql.Error.Usage }
+    let key = file.source.key.clone()
+    let driver = file.driver.clone()
+    if !key.is_empty() {
+        if sql"DELETE FROM rain_gc WHERE object_key=$key AND driver=$driver AND due>$now".exec()? != 1 { fail sql.Error.Usage }
+        let _ = sql"INSERT INTO rain_objects(space,record_id,driver,object_key) VALUES($space,$id,$driver,$key)".exec()?
+    }
+    let _ = sql.exec("INSERT INTO rain_files(space,record_id,filename,byte_size,checksum,payload) VALUES(?,?,?,?,?,?)",[sql.text(space),sql.int(id),sql.text(file.filename),sql.int(file.size),sql.text(file.checksum),sql.bytes(file.source.payload.view_of())])?
+}
+
+@derive(sql.Row)
+priv struct ExternalObject { object_key: str, driver: str }
+
+priv fn source_bytes(space: str, id: i64, file: StoredFile) -> Vec<u8> needs { sql.Db, Storage } fails { sql.Error } {
+    let bytes = if file.payload.is_empty() {
+        let object = sql"SELECT object_key,driver FROM rain_objects WHERE space=$space AND record_id=$id".query_one<ExternalObject>()?
+        if object.driver != Storage.driver() { fail sql.Error.Usage }
+        Storage.fetch(object.object_key)?
+    } else { file.payload.clone() }
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != file.checksum { fail sql.Error.Internal }
+    bytes
+}
+
+// Explicit, bounded write/read/delete check for operators. Never log keys or URLs.
+priv fn check_storage() -> u8 needs { Storage, sql.Db, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let driver = Storage.driver()
+    if !content_ready()? { fail sql.Error.Usage }
+    let probe = nonce()?
+    let key = "rain/check/$probe"
+    if driver != "database" { track_object(key,job_clock()+3600)? }
+    let source = Storage.write(key,probe)?
+    let bytes = if driver == "database" { source.payload.clone() } else { Storage.fetch(key)? }
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != std.enc.hex_32(std.crypto.sha256(probe)) { fail sql.Error.Internal }
+    if driver != "database" {
+        Storage.remove(key)?
+        let _ = sql"DELETE FROM rain_gc WHERE object_key=$key AND driver=$driver".exec()?
+    }
+    std.sys.Stdio.write_out("{\"ok\":true,\"driver\":\"$driver\",\"verified_bytes\":${bytes.len()}}\n") ?? return 1u8
+    0u8
+}
+
+priv fn storage_command(args: Vec<str>) -> u8 needs { Storage, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    if args.len() == 2 && args[1] == "check" { return check_storage()? }
+    let driver = Storage.driver()
+    let now = job_clock()
+    let removed = 0i64
+    if args.len() == 2 && args[1] == "prune" {
+        let _ = sql"DELETE FROM rain_uploads WHERE expires<=$now".exec()?
+        let expired = sql"SELECT driver,object_key FROM rain_gc WHERE driver=$driver AND due<=$now ORDER BY due LIMIT 100".query_as<ExternalObject>()?
+        for item in expired {
+            let key = item.object_key.clone()
+            Storage.remove(key)?
+            removed += sql"DELETE FROM rain_gc WHERE object_key=$key".exec()?
+        }
+    } else if args.len() != 1 { fail sql.Error.Usage }
+    let files = sql"SELECT count(*) FROM rain_files".scalar<i64>()?
+    let remote = sql"SELECT count(*) FROM rain_objects".scalar<i64>()?
+    let pending = sql"SELECT count(*) FROM rain_uploads WHERE expires>$now".scalar<i64>()?
+    let cleanup = sql"SELECT count(*) FROM rain_gc WHERE due<=$now".scalar<i64>()?
+    let variants = sql"SELECT count(*) FROM rain_variants".scalar<i64>()?
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"driver\":\"$driver\",\"files\":$files,\"external\":$remote,\"variants\":$variants,\"pending\":$pending,\"cleanup_due\":$cleanup,\"removed\":$removed}\n") ?? return 1u8
+    0u8
+}
+
+@derive(Copy)
+pub enum Variant { Thumbnail, Preview }
+
+priv fn render_variant(bytes: [u8], edge: u32) -> Vec<u8> fails { image.Error } {
+    let caps = image.Caps { max_pixels:6000000,max_chunks:1024 }
+    let head = image.inspect(bytes,caps)?
+    if !(head.format is .Png | .Jpeg | .Webp | .Gif) || head.w > 8192 || head.h > 8192 { fail image.Error.Unsupported }
+    let src = image.decode(bytes,caps)?
+    if src.w <= edge && src.h <= edge { return image.png_encode(src)? }
+    let longest = if src.w > src.h { src.w } else { src.h }
+    let w = src.w * edge / longest
+    let h = src.h * edge / longest
+    let resized = image.resample(src,if w == 0 { 1u32 } else { w },if h == 0 { 1u32 } else { h },.Lanczos)?
+    image.png_encode(resized)?
+}
+
+pub fn image_variant(space: str, id: i64, kind: Variant) -> http.Response needs { Storage, sql.Db } fails { sql.Error } {
+    let edge = match kind { .Thumbnail => 240u32, .Preview => 800u32 }
+    let variant = "png-$edge"
+    let .Some(checksum) = sql"SELECT checksum FROM rain_files WHERE space=$space AND record_id=$id".scalar_opt<str>()? else { return http.Response.empty(404) }
+    let bytes = if sql"SELECT payload FROM rain_variants WHERE space=$space AND record_id=$id AND checksum=$checksum AND variant=$variant".scalar_opt<Vec<u8>>()? is .Some(hit) { hit.clone() } else {
+        let file = sql"SELECT filename,checksum,payload FROM rain_files WHERE space=$space AND record_id=$id AND checksum=$checksum".query_one<StoredFile>()?
+        let raw = source_bytes(space,id,file)?
+        let png = render_variant(raw.view_of(),edge) ?? return http.Response.empty(415)
+        let _ = sql.exec("INSERT INTO rain_variants(space,record_id,checksum,variant,payload) VALUES(?,?,?,?,?) ON CONFLICT(space,record_id,variant) DO UPDATE SET checksum=excluded.checksum,payload=excluded.payload",[sql.text(space),sql.int(id),sql.text(checksum),sql.text(variant),sql.bytes(png.view_of())])?
+        png
+    }
+    http.Response.bytes(200,move bytes).with_content_type("image/png").with_header("Content-Security-Policy","default-src 'none'; sandbox").with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff")
+}
+
+// The adapter contract can be exercised without credentials or a network.
+priv layer FixtureStorage: Storage {
+    fn driver() -> str { "fixture" }
+    fn write(key: str, _bytes: [u8]) -> StorageSource { StorageSource { key:key.clone() } }
+    fn fetch(_key: str) -> Vec<u8> { [97u8,98u8,99u8] }
+    fn upload_url(key: str, _size: i64) -> str { "https://bucket.example/$key" }
+    fn remove(_key: str) {}
+}
+
+test "direct upload grants bind identity, scope, content and one committed record" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory, FixtureStorage } {
+        content_schema()?
+        let input = UploadRequest { filename:"example.txt",byte_size:3,checksum:std.enc.hex_32(std.crypto.sha256("abc")) }
+        let .Some(grant) = begin_upload("post",1,7,input)? else { fail sql.Error.Internal }
+        let token = grant.token.clone()
+        assert verify_upload("post",2,7,token)?.is_none()
+        assert verify_upload("post",1,8,token)?.is_none()
+        assert verify_upload("other",1,7,token)?.is_none()
+        let .Some(first) = verify_upload("post",1,7,token)? else { fail sql.Error.Internal }
+        let .Some(second) = verify_upload("post",1,7,token)? else { fail sql.Error.Internal }
+        attach("post",1,first)?
+        assert (try attach("post",2,second)).is_err()
+        assert verify_upload("post",1,7,token)?.is_none()
+        assert download("post",1)?.status == 200
+        assert sql"SELECT count(*) FROM rain_objects".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 2
+        detach("post",1)?
+        assert sql"SELECT count(*) FROM rain_gc".scalar<i64>()? == 3
+        assert sql"SELECT count(*) FROM rain_objects".scalar<i64>()? == 0
+        let .Some(expiring) = begin_upload("post",1,7,input)? else { fail sql.Error.Internal }
+        sql.exec_script("UPDATE rain_uploads SET expires=0")?
+        assert verify_upload("post",1,7,expiring.token)?.is_none()
+        let wrong = UploadRequest { filename:"example.txt",byte_size:3,checksum:std.enc.hex_32(std.crypto.sha256("xyz")) }
+        let .Some(bad) = begin_upload("post",1,7,wrong)? else { fail sql.Error.Internal }
+        assert verify_upload("post",1,7,bad.token)?.is_none()
+    }
+}
+
+test "image derivatives reject active markup and re-encode without upscaling" {
+    assert (try render_variant("<svg/>",240)).is_err()
+    let src = image.Image { w:2,h:1,pixels:[0u8,0u8,255u8,255u8,255u8,0u8,0u8,255u8] }
+    let png = image.png_encode(src)?
+    let result = render_variant(png.view_of(),240)?
+    let header = image.inspect(result.view_of(),image.Caps.default())?
+    assert header.format == .Png && header.w == 2 && header.h == 1
+}
+
+test "presigned PUT signs the exact path, content length, host and five minute lifetime" {
+    let config = S3Config { endpoint:"https://s3.example.org",host:"s3.example.org",zone:"us-east-1",bucket:"bucket",access:"sample",secret:"testing-only" }
+    let url = signed_object(config,"PUT","rain/incoming/test",125,"20260102T030405Z")?
+    assert url.ends_with("&X-Amz-Signature=4110c605fb5940d1bcb28fffddd4712221395dd2f911cd531e059e08255e29da")
+    assert !url.contains("testing-only")
+    assert (try signed_object(config,"GET","../invalid",0,"20260102T030405Z")).is_err()
+}

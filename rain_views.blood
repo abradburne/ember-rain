@@ -89,6 +89,7 @@ footer form{display:inline}
 #find{margin:0 0 10px;text-align:left;background:#473a52;color:white}
 #attach{order:-1;font-size:21px;padding:4px 10px}
 .download{display:inline-block;padding:6px 10px;margin-top:4px;border-radius:9px;background:#f1e9de;color:#583e56;text-decoration:none;font-size:13px;font-weight:650}
+.picture img{display:block;border-radius:10px;max-width:100%;max-height:240px;margin:8px 0}
 .download:hover{text-decoration:underline}
 #finder,#uploader{border:0;border-radius:19px;padding:22px;width:min(90vw,540px);max-height:80dvh;color:inherit;background:#fffcf6;box-shadow:0 20px 60px #1b112340}
 #finder::backdrop,#uploader::backdrop{background:#231a2c80}
@@ -275,13 +276,13 @@ $('#sendFile').onclick=async()=>{
   const {file,to}=pendingFile
   sending=true;uploader.hidePopover();$('#notice').textContent='Sending file…'
   try{
-    const token=(await api('auth/csrf')).token
-    const r=await fetch('/rooms/'+to+'/attachments',{method:'POST',headers:{'X-CSRF-Token':token,'X-Rain-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'},body:file})
-    if(!r.ok)throw Error((await r.json().catch(()=>null))?.message||'Could not send file')
-    await r.json();last='';await refresh()
+    const base='/rooms/'+to
+    await Rain.upload(file,{begin:base+'/uploads',complete:base+'/uploads/complete',relay:base+'/attachments'})
+    last='';await refresh()
   }catch(e){warn(e)}finally{sending=false}
 }
 
+feed.addEventListener('error',e=>{if(e.target.matches?.('.picture img'))e.target.closest('.picture').hidden=true},true)
 $('#find').hidden=$('#attach').hidden=false
 function watch(topic){
   if(sockets.has(topic)||stopped)return
@@ -550,6 +551,10 @@ priv enum WebRoute {
     Op_searchMessages,
     Op_recentSearches,
     Op_clearSearches,
+    Op_beginAttachment(i64),
+    Op_completeAttachment(i64),
+    Op_thumbnailAttachment(i64),
+    Op_previewAttachment(i64),
 }
 
 priv fn typed_route(req: http.Request) -> Option<WebRoute> {
@@ -636,6 +641,26 @@ priv fn typed_route(req: http.Request) -> Option<WebRoute> {
     if req.method() == .Delete && path == "/searches" {
         return .Some(.Op_clearSearches)
     }
+    if req.method() == .Post && path == "/rooms/{id}/uploads" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_beginAttachment(id))
+    }
+    if req.method() == .Post && path == "/rooms/{id}/uploads/complete" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_completeAttachment(id))
+    }
+    if req.method() == .Get && path == "/attachments/{id}/thumbnail" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_thumbnailAttachment(id))
+    }
+    if req.method() == .Get && path == "/attachments/{id}/preview" {
+        let id = std.num.parse_i64(req.param(0) ?? "") ?? return .None
+        if id <= 0 { return .None }
+        return .Some(.Op_previewAttachment(id))
+    }
     .None
 }
 
@@ -649,6 +674,10 @@ priv fn contract_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_endpoint(http.post_route("/searches").with_max_body(65536),1000021)?
     b.add_endpoint(http.get_route("/searches").with_max_body(65536),1000022)?
     b.add_endpoint(http.delete_route("/searches").with_max_body(65536),1000023)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads").with_max_body(65536),1000024)?
+    b.add_endpoint(http.post_route("/rooms/{id}/uploads/complete").with_max_body(65536),1000025)?
+    b.add_endpoint(http.get_route("/attachments/{id}/thumbnail").with_max_body(65536),1000026)?
+    b.add_endpoint(http.get_route("/attachments/{id}/preview").with_max_body(65536),1000027)?
 }
 priv fn web_contract() -> str { r#####"{
   "openapi": "3.1.0",
@@ -2395,8 +2424,274 @@ priv fn web_contract() -> str { r#####"{
           }
         }
       }
+    },
+    "/rooms/{id}/uploads": {
+      "post": {
+        "operationId": "beginAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "filename": {
+                    "type": "string"
+                  },
+                  "byte_size": {
+                    "type": "integer"
+                  },
+                  "checksum": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "filename",
+                  "byte_size",
+                  "checksum"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Temporary upload target or local relay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "driver": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "driver",
+                    "url",
+                    "token",
+                    "expires"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "413": {
+            "description": "Upload exceeds 2 MiB"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/rooms/{id}/uploads/complete": {
+      "post": {
+        "operationId": "completeAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "token"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "room_id": {
+                      "type": "integer"
+                    },
+                    "creator_id": {
+                      "type": "integer"
+                    },
+                    "body": {
+                      "type": "string"
+                    },
+                    "sent_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "room_id",
+                    "creator_id",
+                    "body",
+                    "sent_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "413": {
+            "description": "Upload exceeds 2 MiB"
+          },
+          "422": {
+            "description": "Invalid input"
+          }
+        }
+      }
+    },
+    "/attachments/{id}/thumbnail": {
+      "get": {
+        "operationId": "thumbnailAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Missing file"
+          },
+          "415": {
+            "description": "No safe preview"
+          }
+        }
+      }
+    },
+    "/attachments/{id}/preview": {
+      "get": {
+        "operationId": "previewAttachment",
+        "x-rain-route": true,
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Missing file"
+          },
+          "415": {
+            "description": "No safe preview"
+          }
+        }
+      }
     }
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "c931b84a400247cb167a5777891298adedba5e27de9e271d6e18192d0604aa92"
+priv const VIEW_VERSION: str = "e82bdbfce4fb02caad43e173bd37c4e4a12a0850aaf908aa11d914ec67a3f330"

@@ -83,7 +83,7 @@ priv fn timeline(id: i64, unread: i64) -> Markup needs { sql.Db } fails { sql.Er
     for i in 0..posts.len() {
         let post = posts[posts.len()-1-i]
         if post.id == unread { feed.append(view_divider()) }
-        feed.append(view_message(std.text.show(post.id),view_byline(post.author,std.text.show(post.sent_at)),post.body,file_link(post.id,post.byte_size)))
+        feed.append(view_message(std.text.show(post.id),view_byline(post.author,std.text.show(post.sent_at)),post.body,file_link(post.id,post.byte_size,post.body)))
     }
     feed
 }
@@ -151,6 +151,10 @@ priv fn web_allowed(user: Principal, req: http.Request) -> bool needs { sql.Db }
     match route {
         .Op_listNotifications | .Op_list_rooms | .Op_list_users | .Op_create_rooms | .Op_openDirect | .Op_create_messages => true,
         .Op_uploadAttachment(id) => member(user.id,id)?,
+        .Op_beginAttachment(id) => member(user.id,id)?,
+        .Op_completeAttachment(id) => member(user.id,id)?,
+        .Op_thumbnailAttachment(id) => can_download(user.id,id)?,
+        .Op_previewAttachment(id) => can_download(user.id,id)?,
         .Op_downloadAttachment(id) => can_download(user.id,id)?,
         .Op_searchMessages | .Op_recentSearches | .Op_clearSearches => true,
         .Op_chat(id) => member(user.id,id)?,
@@ -270,8 +274,10 @@ priv fn direct(user: Principal, storage: str, ids: Vec<i64>) -> Room needs { sql
 
 priv fn invalid_input() -> http.Response { http.Response.error_json(422,"invalid_input","Check the request fields") }
 
-priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { Storage, sql.Db, Live, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let .Some(route) = typed_route(req) else { return forbidden() }
+    if route is .Op_thumbnailAttachment(id) { return image_variant("messages",id,.Thumbnail)? }
+    if route is .Op_previewAttachment(id) { return image_variant("messages",id,.Preview)? }
     if route is .Op_downloadAttachment(id) { return download("messages",id)? }
     if route == .Op_searchMessages { return search_messages(user.id,req)? }
     if route == .Op_recentSearches { return http.Response.json(200,recent_searches(user.id)?) }
@@ -326,11 +332,25 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         for id in ids { Live.notify(id) }
         return http.Response.json(200,summary(user,room)?)
     }
-    let upload = match route { .Op_uploadAttachment(id) => id, _ => 0i64 }
+    if route is .Op_beginAttachment(id) {
+        let input = std.json.decode_bytes<UploadRequest>(req.body_bytes()) ?? return invalid_input()
+        let grant = begin_upload("messages",user.id,id,input)? ?? return invalid_input()
+        return http.Response.json(200,grant)
+    }
+    let upload = match route { .Op_uploadAttachment(id) => id, .Op_completeAttachment(id) => id, _ => 0i64 }
     if route == .Op_create_messages || upload > 0 {
+        let pending: Option<PendingFile> = .None
         let input = if upload > 0 {
-            let filename = upload_name(req) ?? return http.Response.error_json(422,"upload","Send a non-empty file with a valid name up to 2 MiB")
-            NewMessage { room_id:upload,body:filename }
+            let file = if route is .Op_completeAttachment(_) {
+                let receipt = std.json.decode_bytes<UploadReceipt>(req.body_bytes()) ?? return invalid_input()
+                verify_upload("messages",user.id,upload,receipt.token)? ?? return http.Response.error_json(422,"upload","Invalid, expired or incomplete upload")
+            } else {
+                let filename = upload_name(req) ?? return http.Response.error_json(422,"upload","Send a non-empty file with a valid name up to 2 MiB")
+                prepare_file(filename,req.body_bytes())?
+            }
+            let input = NewMessage {room_id:upload,body:file.filename.clone()}
+            pending = .Some(move file)
+            input
         } else if form_request(req) {
             let pairs = form_fields(req)
             let room_id = std.num.parse_i64(http.Form.get_cloned(pairs,"room_id") ?? "") ?? return invalid_input()
@@ -347,7 +367,7 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
             provide { sql.InTx(tx.id()) } {
                 if !member(user.id,room.id)? { fail sql.Error.Usage }
                 let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
-                if upload > 0 { attach("messages",saved.id,saved.body,req.body_bytes())? }
+                if pending is .Some(file) { attach("messages",saved.id,file)? }
                 index_text("messages",saved.id,saved.body)?
                 deliver(saved,room,members,upload > 0)?
                 queue_message(saved)?

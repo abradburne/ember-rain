@@ -37,6 +37,24 @@ async function send<T>(method: string, url: string, body?: unknown, binary = fal
   return data as T
 }
 
+export async function uploadFile<T>(file: File, actions: {
+  begin: (input: {filename: string; byte_size: number; checksum: string}) => Promise<{url: string; token: string}>
+  complete: (input: {token: string}) => Promise<T>
+  relay: (file: File) => Promise<T>
+}): Promise<T> {
+  if (!file.size || file.size > 2097152) throw new RangeError('Choose a non-empty file up to 2 MiB')
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  const checksum = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  const grant = await actions.begin({filename:file.name, byte_size:file.size, checksum})
+  if (!grant.url) return actions.relay(file)
+  const res = await fetch(grant.url, {
+    method:'PUT', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
+    headers:{'Content-Type':'application/octet-stream'}, body:file
+  })
+  if (!res.ok) throw new RainError(res.status, 'Object upload failed')
+  return actions.complete({token:grant.token})
+}
+
 export const paths = {
   register: () => '/auth/register',
   login: () => '/auth/login',
@@ -61,6 +79,10 @@ export const paths = {
   searchMessages: () => '/searches',
   recentSearches: () => '/searches',
   clearSearches: () => '/searches',
+  beginAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/uploads',
+  completeAttachment: (id: number) => '/rooms/' + identifier(id, 1) + '/uploads/complete',
+  thumbnailAttachment: (id: number) => '/attachments/' + identifier(id, 1) + '/thumbnail',
+  previewAttachment: (id: number) => '/attachments/' + identifier(id, 1) + '/preview',
 } as const
 
 export const api = {
@@ -87,4 +109,8 @@ export const api = {
   searchMessages: (body: { "query": string }) => send<Array<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number; "author": string; "byte_size": number }>>('POST', paths.searchMessages(), body),
   recentSearches: () => send<Array<{ "phrase": string }>>('GET', paths.recentSearches()),
   clearSearches: () => send<void>('DELETE', paths.clearSearches()),
+  beginAttachment: (id: number, body: { "filename": string; "byte_size": number; "checksum": string }) => send<{ "driver": string; "url": string; "token": string; "expires": number }>('POST', paths.beginAttachment(id), body),
+  completeAttachment: (id: number, body: { "token": string }) => send<{ "id": number; "room_id": number; "creator_id": number; "body": string; "sent_at": number }>('POST', paths.completeAttachment(id), body),
+  thumbnailAttachment: (id: number) => send<Blob>('GET', paths.thumbnailAttachment(id), undefined, true),
+  previewAttachment: (id: number) => send<Blob>('GET', paths.previewAttachment(id), undefined, true),
 } as const
