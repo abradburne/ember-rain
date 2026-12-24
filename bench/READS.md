@@ -61,4 +61,6 @@ Headless Chrome covered database and encrypted session cookies, three isolated u
 
 ## PostgreSQL follow-up
 
-In a separate comparison with Ember 07d166c, PostgreSQL used the composite index for a direct ordered join on the latest page. SQLite retained the bounded subquery. Three paired samples with four clients and two seconds per sample on the same 80k layout measured 3,940 to 4,973 requests/s for recent rooms and 4,081 to 4,493 for dormant rooms. Recent p95 fell from 1.63 to 1.22 ms. Dormant p95 was similar at 1.56 and 1.57 ms.
+In a separate comparison with Ember 07d166c, PostgreSQL chose the primary key for recent rooms and migration 15’s composite index for dormant rooms in the direct ordered join on the latest page. SQLite retained the bounded subquery. Three paired samples with four clients and two seconds per sample on the same 80k layout measured 3,940 to 4,973 requests/s for recent rooms and 4,081 to 4,493 for dormant rooms. Recent p95 fell from 1.63 to 1.22 ms. Dormant p95 was similar at 1.56 and 1.57 ms.
+
+At Ember aeeb5da, a separate SQLite pass with 64 concurrent clients ran for 15 seconds per route, with 317,365 successful requests and zero errors. Recent rooms reached 6,715 requests/s (p95 9.70 ms), dormant rooms 567 (115.26 ms), short rooms 7,888 (8.44 ms), and unchanged HTML refreshes 5,973 (11.71 ms). The dormant case still needs work.
