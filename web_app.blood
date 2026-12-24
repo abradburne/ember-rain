@@ -76,7 +76,7 @@ priv struct ChatProps { room_id: i64, account_id: i64 }
 priv struct Entry { id: i64, name: str, body: str, sent_at: i64 }
 
 priv fn timeline(id: i64, unread: i64) -> Markup needs { sql.Db } fails { sql.Error } {
-    let posts = sql"SELECT * FROM (SELECT m.id,u.name,m.body,m.sent_at FROM messages m JOIN users u ON u.id=m.creator_id WHERE m.room_id=$id ORDER BY m.id DESC LIMIT 100) ORDER BY id".query_as<Entry>()?
+    let posts = sql"SELECT * FROM (SELECT m.id,u.name,m.body,m.sent_at FROM messages m JOIN users u ON u.id=m.creator_id WHERE m.room_id=$id ORDER BY m.id DESC LIMIT 100) AS recent ORDER BY id".query_as<Entry>()?
     let feed = Markup {}
     if posts.is_empty() {
         if id == 0 { return view_empty("Start a conversation","Use + to create a room or send a direct message.") }
@@ -127,7 +127,7 @@ priv fn web_registered(id: i64, name: str) needs { sql.Db } fails { sql.Error } 
 
 // Existing rooms gained an empty visibility column. Only those and explicitly open rooms are public.
 priv fn grant_open_rooms() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("INSERT OR IGNORE INTO memberships(room_id,user_id) SELECT r.id,u.id FROM rooms r CROSS JOIN users u WHERE r.visibility=''; UPDATE rooms SET visibility='open',label=name WHERE visibility=''")?
+    sql.exec_script("INSERT INTO memberships(room_id,user_id) SELECT r.id,u.id FROM rooms r CROSS JOIN users u WHERE r.visibility='' ON CONFLICT DO NOTHING; UPDATE rooms SET visibility='open',label=name WHERE visibility=''")?
 }
 
 priv fn member(user_id: i64, room_id: i64) -> bool needs { sql.Db } fails { sql.Error } {

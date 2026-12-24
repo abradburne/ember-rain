@@ -1,7 +1,25 @@
 // rain 0.2.0 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]},{"op":"create","name":"RoomUpdate","fields":["room_id:Room","message_id:Message"]},{"op":"unique","name":"RoomUpdate","fields":["room_id"]}]
 namespace app
 
-priv fn migrations() -> Vec<sql.Migration> {
+priv fn migrations() -> Vec<sql.Migration> needs { sql.Db } {
+    if sql.Db.dialect() is .Postgres {
+        return [
+            sql.Migration { version: 1, name: "create_users", up: r#"CREATE TABLE "users" (id BIGSERIAL PRIMARY KEY, "name" TEXT NOT NULL)"# },
+            sql.Migration { version: 2, name: "unique_users", up: r#"CREATE UNIQUE INDEX "rain_unique_2" ON "users" ("name")"# },
+            sql.Migration { version: 3, name: "create_rooms", up: r#"CREATE TABLE "rooms" (id BIGSERIAL PRIMARY KEY, "name" TEXT NOT NULL, "creator_id" BIGINT NOT NULL REFERENCES "users"(id) ON DELETE RESTRICT); CREATE INDEX "rain_3_creator_id" ON "rooms" ("creator_id")"# },
+            sql.Migration { version: 4, name: "unique_rooms", up: r#"CREATE UNIQUE INDEX "rain_unique_4" ON "rooms" ("name")"# },
+            sql.Migration { version: 5, name: "create_memberships", up: r#"CREATE TABLE "memberships" (id BIGSERIAL PRIMARY KEY, "room_id" BIGINT NOT NULL REFERENCES "rooms"(id) ON DELETE RESTRICT, "user_id" BIGINT NOT NULL REFERENCES "users"(id) ON DELETE RESTRICT); CREATE INDEX "rain_5_room_id" ON "memberships" ("room_id"); CREATE INDEX "rain_5_user_id" ON "memberships" ("user_id")"# },
+            sql.Migration { version: 6, name: "unique_memberships", up: r#"CREATE UNIQUE INDEX "rain_unique_6" ON "memberships" ("room_id", "user_id")"# },
+            sql.Migration { version: 7, name: "create_messages", up: r#"CREATE TABLE "messages" (id BIGSERIAL PRIMARY KEY, "room_id" BIGINT NOT NULL REFERENCES "rooms"(id) ON DELETE RESTRICT, "creator_id" BIGINT NOT NULL REFERENCES "users"(id) ON DELETE RESTRICT, "body" TEXT NOT NULL); CREATE INDEX "rain_7_room_id" ON "messages" ("room_id"); CREATE INDEX "rain_7_creator_id" ON "messages" ("creator_id")"# },
+            sql.Migration { version: 8, name: "add_messages", up: r#"ALTER TABLE "messages" ADD COLUMN "sent_at" BIGINT NOT NULL DEFAULT 0"# },
+            sql.Migration { version: 9, name: "add_rooms", up: r#"ALTER TABLE "rooms" ADD COLUMN "visibility" TEXT NOT NULL DEFAULT ''; ALTER TABLE "rooms" ADD COLUMN "label" TEXT NOT NULL DEFAULT ''"# },
+            sql.Migration { version: 10, name: "create_directs", up: r#"CREATE TABLE "directs" (id BIGSERIAL PRIMARY KEY, "room_id" BIGINT NOT NULL REFERENCES "rooms"(id) ON DELETE RESTRICT, "participant_key" TEXT NOT NULL); CREATE INDEX "rain_10_room_id" ON "directs" ("room_id")"# },
+            sql.Migration { version: 11, name: "unique_directs", up: r#"CREATE UNIQUE INDEX "rain_unique_11" ON "directs" ("participant_key")"# },
+            sql.Migration { version: 12, name: "unique_directs", up: r#"CREATE UNIQUE INDEX "rain_unique_12" ON "directs" ("room_id")"# },
+            sql.Migration { version: 13, name: "create_roomupdates", up: r#"CREATE TABLE "roomupdates" (id BIGSERIAL PRIMARY KEY, "room_id" BIGINT NOT NULL REFERENCES "rooms"(id) ON DELETE RESTRICT, "message_id" BIGINT NOT NULL REFERENCES "messages"(id) ON DELETE RESTRICT); CREATE INDEX "rain_13_room_id" ON "roomupdates" ("room_id"); CREATE INDEX "rain_13_message_id" ON "roomupdates" ("message_id")"# },
+            sql.Migration { version: 14, name: "unique_roomupdates", up: r#"CREATE UNIQUE INDEX "rain_unique_14" ON "roomupdates" ("room_id")"# },
+        ]
+    }
     [
         sql.Migration { version: 1, name: "create_users", up: "CREATE TABLE [users] (id INTEGER PRIMARY KEY AUTOINCREMENT, [name] TEXT NOT NULL)" },
         sql.Migration { version: 2, name: "unique_users", up: "CREATE UNIQUE INDEX [rain_unique_2] ON [users] ([name])" },
@@ -28,7 +46,9 @@ priv struct RainVersion {
 }
 
 priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
+    if sql.Db.dialect() is .Postgres {
+        if sql"SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
+    } else if sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()? == 0 { return 0 }
     let rows = sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version".query_as<RainVersion>()?
     let steps = migrations()
     for i in 0..rows.len() {
@@ -37,6 +57,12 @@ priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
         }
     }
     rows.len()
+}
+
+priv fn infrastructure(ddl: str) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        sql.exec_script(ddl.replace("INTEGER PRIMARY KEY AUTOINCREMENT","BIGSERIAL PRIMARY KEY").replace(" INTEGER"," BIGINT"))?
+    } else { sql.exec_script(ddl)? }
 }
 
 priv fn migrate() needs { sql.Db } fails { sql.Error } {
@@ -144,17 +170,17 @@ pub enum Change {
     ForRoomUpdate(DraftRoomUpdate),
 }
 pub fn UserQuery.order_name(mut q: UserQuery, descending: bool = false) { q.order = "name"; q.descending = descending }
-pub fn UserQuery.eq_name(mut q: UserQuery, value: str) { q.terms.push(sql"[name] = $value") }
+pub fn UserQuery.eq_name(mut q: UserQuery, value: str) { q.terms.push(sql"\"name\" = $value") }
 pub fn UserQuery.order_id(mut q: UserQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn UserQuery.eq_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn UserQuery.gt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn UserQuery.lt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn UserQuery.eq_id(mut q: UserQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn UserQuery.gt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn UserQuery.lt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct UserQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -166,7 +192,7 @@ pub fn UserQuery.page(mut q: UserQuery, size: i64, offset: i64 = 0) fails { sql.
 
 pub fn UserQuery.count(q: UserQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [users] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"users\" $clauses".scalar<i64>()?
 }
 
 pub fn UserQuery.all(q: UserQuery) -> Vec<User> needs { sql.Db } fails { sql.Error } {
@@ -175,7 +201,7 @@ pub fn UserQuery.all(q: UserQuery) -> Vec<User> needs { sql.Db } fails { sql.Err
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [users] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<User>()?
+    sql"SELECT * FROM \"users\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<User>()?
 }
 
 pub fn UserQuery.first(q: UserQuery) -> Option<User> needs { sql.Db } fails { sql.Error } {
@@ -204,7 +230,7 @@ pub fn DraftUser.validate(input: DraftUser) -> Validation {
     errors
 }
 pub fn RoomQuery.order_name(mut q: RoomQuery, descending: bool = false) { q.order = "name"; q.descending = descending }
-pub fn RoomQuery.eq_name(mut q: RoomQuery, value: str) { q.terms.push(sql"[name] = $value") }
+pub fn RoomQuery.eq_name(mut q: RoomQuery, value: str) { q.terms.push(sql"\"name\" = $value") }
 
 // One bound IN query per batch. The caller retains row ordering and duplicate keys.
 pub fn preload_rooms_creator_id(rows: Vec<Room>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
@@ -216,7 +242,7 @@ pub fn preload_rooms_creator_id(rows: Vec<Room>) -> Map<i64,User> needs { sql.Db
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            let parents = sql"SELECT * FROM \"users\" WHERE id IN $ids".query_as<User>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -233,7 +259,7 @@ pub fn preload_rooms_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Room>> nee
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [rooms] WHERE [creator_id] IN $ids ORDER BY id".query_as<Room>()?
+            let rows = sql"SELECT * FROM \"rooms\" WHERE \"creator_id\" IN $ids ORDER BY id".query_as<Room>()?
             for row in rows {
                 let key = row.r#creator_id
                 let bucket = groups.remove(key) ?? []
@@ -246,23 +272,23 @@ pub fn preload_rooms_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Room>> nee
     groups
 }
 pub fn RoomQuery.order_creator_id(mut q: RoomQuery, descending: bool = false) { q.order = "creator_id"; q.descending = descending }
-pub fn RoomQuery.eq_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] = $value") }
-pub fn RoomQuery.gt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] > $value") }
-pub fn RoomQuery.lt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] < $value") }
+pub fn RoomQuery.eq_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"creator_id\" = $value") }
+pub fn RoomQuery.gt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"creator_id\" > $value") }
+pub fn RoomQuery.lt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"creator_id\" < $value") }
 pub fn RoomQuery.order_visibility(mut q: RoomQuery, descending: bool = false) { q.order = "visibility"; q.descending = descending }
-pub fn RoomQuery.eq_visibility(mut q: RoomQuery, value: str) { q.terms.push(sql"[visibility] = $value") }
+pub fn RoomQuery.eq_visibility(mut q: RoomQuery, value: str) { q.terms.push(sql"\"visibility\" = $value") }
 pub fn RoomQuery.order_label(mut q: RoomQuery, descending: bool = false) { q.order = "label"; q.descending = descending }
-pub fn RoomQuery.eq_label(mut q: RoomQuery, value: str) { q.terms.push(sql"[label] = $value") }
+pub fn RoomQuery.eq_label(mut q: RoomQuery, value: str) { q.terms.push(sql"\"label\" = $value") }
 pub fn RoomQuery.order_id(mut q: RoomQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn RoomQuery.eq_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn RoomQuery.gt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn RoomQuery.lt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn RoomQuery.eq_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn RoomQuery.gt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn RoomQuery.lt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct RoomQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -274,7 +300,7 @@ pub fn RoomQuery.page(mut q: RoomQuery, size: i64, offset: i64 = 0) fails { sql.
 
 pub fn RoomQuery.count(q: RoomQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [rooms] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"rooms\" $clauses".scalar<i64>()?
 }
 
 pub fn RoomQuery.all(q: RoomQuery) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
@@ -283,7 +309,7 @@ pub fn RoomQuery.all(q: RoomQuery) -> Vec<Room> needs { sql.Db } fails { sql.Err
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [rooms] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Room>()?
+    sql"SELECT * FROM \"rooms\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Room>()?
 }
 
 pub fn RoomQuery.first(q: RoomQuery) -> Option<Room> needs { sql.Db } fails { sql.Error } {
@@ -323,7 +349,7 @@ pub fn preload_memberships_room_id(rows: Vec<Membership>) -> Map<i64,Room> needs
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            let parents = sql"SELECT * FROM \"rooms\" WHERE id IN $ids".query_as<Room>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -340,7 +366,7 @@ pub fn preload_memberships_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Members
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [memberships] WHERE [room_id] IN $ids ORDER BY id".query_as<Membership>()?
+            let rows = sql"SELECT * FROM \"memberships\" WHERE \"room_id\" IN $ids ORDER BY id".query_as<Membership>()?
             for row in rows {
                 let key = row.r#room_id
                 let bucket = groups.remove(key) ?? []
@@ -353,9 +379,9 @@ pub fn preload_memberships_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Members
     groups
 }
 pub fn MembershipQuery.order_room_id(mut q: MembershipQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
-pub fn MembershipQuery.eq_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
-pub fn MembershipQuery.gt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
-pub fn MembershipQuery.lt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+pub fn MembershipQuery.eq_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"room_id\" = $value") }
+pub fn MembershipQuery.gt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"room_id\" > $value") }
+pub fn MembershipQuery.lt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"room_id\" < $value") }
 
 // One bound IN query per batch. The caller retains row ordering and duplicate keys.
 pub fn preload_memberships_user_id(rows: Vec<Membership>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
@@ -367,7 +393,7 @@ pub fn preload_memberships_user_id(rows: Vec<Membership>) -> Map<i64,User> needs
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            let parents = sql"SELECT * FROM \"users\" WHERE id IN $ids".query_as<User>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -384,7 +410,7 @@ pub fn preload_memberships_by_user_id(parents: Vec<User>) -> Map<i64,Vec<Members
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [memberships] WHERE [user_id] IN $ids ORDER BY id".query_as<Membership>()?
+            let rows = sql"SELECT * FROM \"memberships\" WHERE \"user_id\" IN $ids ORDER BY id".query_as<Membership>()?
             for row in rows {
                 let key = row.r#user_id
                 let bucket = groups.remove(key) ?? []
@@ -397,19 +423,19 @@ pub fn preload_memberships_by_user_id(parents: Vec<User>) -> Map<i64,Vec<Members
     groups
 }
 pub fn MembershipQuery.order_user_id(mut q: MembershipQuery, descending: bool = false) { q.order = "user_id"; q.descending = descending }
-pub fn MembershipQuery.eq_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] = $value") }
-pub fn MembershipQuery.gt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] > $value") }
-pub fn MembershipQuery.lt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] < $value") }
+pub fn MembershipQuery.eq_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"user_id\" = $value") }
+pub fn MembershipQuery.gt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"user_id\" > $value") }
+pub fn MembershipQuery.lt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"user_id\" < $value") }
 pub fn MembershipQuery.order_id(mut q: MembershipQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn MembershipQuery.eq_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn MembershipQuery.gt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn MembershipQuery.lt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn MembershipQuery.eq_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn MembershipQuery.gt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn MembershipQuery.lt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct MembershipQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -421,7 +447,7 @@ pub fn MembershipQuery.page(mut q: MembershipQuery, size: i64, offset: i64 = 0) 
 
 pub fn MembershipQuery.count(q: MembershipQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [memberships] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"memberships\" $clauses".scalar<i64>()?
 }
 
 pub fn MembershipQuery.all(q: MembershipQuery) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
@@ -430,7 +456,7 @@ pub fn MembershipQuery.all(q: MembershipQuery) -> Vec<Membership> needs { sql.Db
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [memberships] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Membership>()?
+    sql"SELECT * FROM \"memberships\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Membership>()?
 }
 
 pub fn MembershipQuery.first(q: MembershipQuery) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
@@ -471,7 +497,7 @@ pub fn preload_messages_room_id(rows: Vec<Message>) -> Map<i64,Room> needs { sql
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            let parents = sql"SELECT * FROM \"rooms\" WHERE id IN $ids".query_as<Room>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -488,7 +514,7 @@ pub fn preload_messages_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Message>> 
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [messages] WHERE [room_id] IN $ids ORDER BY id".query_as<Message>()?
+            let rows = sql"SELECT * FROM \"messages\" WHERE \"room_id\" IN $ids ORDER BY id".query_as<Message>()?
             for row in rows {
                 let key = row.r#room_id
                 let bucket = groups.remove(key) ?? []
@@ -501,9 +527,9 @@ pub fn preload_messages_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Message>> 
     groups
 }
 pub fn MessageQuery.order_room_id(mut q: MessageQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
-pub fn MessageQuery.eq_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
-pub fn MessageQuery.gt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
-pub fn MessageQuery.lt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+pub fn MessageQuery.eq_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"room_id\" = $value") }
+pub fn MessageQuery.gt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"room_id\" > $value") }
+pub fn MessageQuery.lt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"room_id\" < $value") }
 
 // One bound IN query per batch. The caller retains row ordering and duplicate keys.
 pub fn preload_messages_creator_id(rows: Vec<Message>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
@@ -515,7 +541,7 @@ pub fn preload_messages_creator_id(rows: Vec<Message>) -> Map<i64,User> needs { 
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            let parents = sql"SELECT * FROM \"users\" WHERE id IN $ids".query_as<User>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -532,7 +558,7 @@ pub fn preload_messages_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Message
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [messages] WHERE [creator_id] IN $ids ORDER BY id".query_as<Message>()?
+            let rows = sql"SELECT * FROM \"messages\" WHERE \"creator_id\" IN $ids ORDER BY id".query_as<Message>()?
             for row in rows {
                 let key = row.r#creator_id
                 let bucket = groups.remove(key) ?? []
@@ -545,25 +571,25 @@ pub fn preload_messages_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Message
     groups
 }
 pub fn MessageQuery.order_creator_id(mut q: MessageQuery, descending: bool = false) { q.order = "creator_id"; q.descending = descending }
-pub fn MessageQuery.eq_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] = $value") }
-pub fn MessageQuery.gt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] > $value") }
-pub fn MessageQuery.lt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] < $value") }
+pub fn MessageQuery.eq_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"creator_id\" = $value") }
+pub fn MessageQuery.gt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"creator_id\" > $value") }
+pub fn MessageQuery.lt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"creator_id\" < $value") }
 pub fn MessageQuery.order_body(mut q: MessageQuery, descending: bool = false) { q.order = "body"; q.descending = descending }
-pub fn MessageQuery.eq_body(mut q: MessageQuery, value: str) { q.terms.push(sql"[body] = $value") }
+pub fn MessageQuery.eq_body(mut q: MessageQuery, value: str) { q.terms.push(sql"\"body\" = $value") }
 pub fn MessageQuery.order_sent_at(mut q: MessageQuery, descending: bool = false) { q.order = "sent_at"; q.descending = descending }
-pub fn MessageQuery.eq_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] = $value") }
-pub fn MessageQuery.gt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] > $value") }
-pub fn MessageQuery.lt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] < $value") }
+pub fn MessageQuery.eq_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"sent_at\" = $value") }
+pub fn MessageQuery.gt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"sent_at\" > $value") }
+pub fn MessageQuery.lt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"sent_at\" < $value") }
 pub fn MessageQuery.order_id(mut q: MessageQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn MessageQuery.eq_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn MessageQuery.gt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn MessageQuery.lt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn MessageQuery.eq_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn MessageQuery.gt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn MessageQuery.lt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct MessageQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -575,7 +601,7 @@ pub fn MessageQuery.page(mut q: MessageQuery, size: i64, offset: i64 = 0) fails 
 
 pub fn MessageQuery.count(q: MessageQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [messages] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"messages\" $clauses".scalar<i64>()?
 }
 
 pub fn MessageQuery.all(q: MessageQuery) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
@@ -584,7 +610,7 @@ pub fn MessageQuery.all(q: MessageQuery) -> Vec<Message> needs { sql.Db } fails 
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [messages] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Message>()?
+    sql"SELECT * FROM \"messages\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Message>()?
 }
 
 pub fn MessageQuery.first(q: MessageQuery) -> Option<Message> needs { sql.Db } fails { sql.Error } {
@@ -625,7 +651,7 @@ pub fn preload_directs_room_id(rows: Vec<Direct>) -> Map<i64,Room> needs { sql.D
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            let parents = sql"SELECT * FROM \"rooms\" WHERE id IN $ids".query_as<Room>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -642,7 +668,7 @@ pub fn preload_directs_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Direct>> ne
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [directs] WHERE [room_id] IN $ids ORDER BY id".query_as<Direct>()?
+            let rows = sql"SELECT * FROM \"directs\" WHERE \"room_id\" IN $ids ORDER BY id".query_as<Direct>()?
             for row in rows {
                 let key = row.r#room_id
                 let bucket = groups.remove(key) ?? []
@@ -655,21 +681,21 @@ pub fn preload_directs_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Direct>> ne
     groups
 }
 pub fn DirectQuery.order_room_id(mut q: DirectQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
-pub fn DirectQuery.eq_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
-pub fn DirectQuery.gt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
-pub fn DirectQuery.lt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+pub fn DirectQuery.eq_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"room_id\" = $value") }
+pub fn DirectQuery.gt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"room_id\" > $value") }
+pub fn DirectQuery.lt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"room_id\" < $value") }
 pub fn DirectQuery.order_participant_key(mut q: DirectQuery, descending: bool = false) { q.order = "participant_key"; q.descending = descending }
-pub fn DirectQuery.eq_participant_key(mut q: DirectQuery, value: str) { q.terms.push(sql"[participant_key] = $value") }
+pub fn DirectQuery.eq_participant_key(mut q: DirectQuery, value: str) { q.terms.push(sql"\"participant_key\" = $value") }
 pub fn DirectQuery.order_id(mut q: DirectQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn DirectQuery.eq_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn DirectQuery.gt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn DirectQuery.lt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn DirectQuery.eq_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn DirectQuery.gt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn DirectQuery.lt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct DirectQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -681,7 +707,7 @@ pub fn DirectQuery.page(mut q: DirectQuery, size: i64, offset: i64 = 0) fails { 
 
 pub fn DirectQuery.count(q: DirectQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [directs] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"directs\" $clauses".scalar<i64>()?
 }
 
 pub fn DirectQuery.all(q: DirectQuery) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
@@ -690,7 +716,7 @@ pub fn DirectQuery.all(q: DirectQuery) -> Vec<Direct> needs { sql.Db } fails { s
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [directs] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Direct>()?
+    sql"SELECT * FROM \"directs\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Direct>()?
 }
 
 pub fn DirectQuery.first(q: DirectQuery) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
@@ -730,7 +756,7 @@ pub fn preload_roomupdates_room_id(rows: Vec<RoomUpdate>) -> Map<i64,Room> needs
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            let parents = sql"SELECT * FROM \"rooms\" WHERE id IN $ids".query_as<Room>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -747,7 +773,7 @@ pub fn preload_roomupdates_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<RoomUpd
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [roomupdates] WHERE [room_id] IN $ids ORDER BY id".query_as<RoomUpdate>()?
+            let rows = sql"SELECT * FROM \"roomupdates\" WHERE \"room_id\" IN $ids ORDER BY id".query_as<RoomUpdate>()?
             for row in rows {
                 let key = row.r#room_id
                 let bucket = groups.remove(key) ?? []
@@ -760,9 +786,9 @@ pub fn preload_roomupdates_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<RoomUpd
     groups
 }
 pub fn RoomUpdateQuery.order_room_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
-pub fn RoomUpdateQuery.eq_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
-pub fn RoomUpdateQuery.gt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
-pub fn RoomUpdateQuery.lt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+pub fn RoomUpdateQuery.eq_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"room_id\" = $value") }
+pub fn RoomUpdateQuery.gt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"room_id\" > $value") }
+pub fn RoomUpdateQuery.lt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"room_id\" < $value") }
 
 // One bound IN query per batch. The caller retains row ordering and duplicate keys.
 pub fn preload_roomupdates_message_id(rows: Vec<RoomUpdate>) -> Map<i64,Message> needs { sql.Db } fails { sql.Error } {
@@ -774,7 +800,7 @@ pub fn preload_roomupdates_message_id(rows: Vec<RoomUpdate>) -> Map<i64,Message>
         if keys.len() == 400 || i+1 == rows.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let parents = sql"SELECT * FROM [messages] WHERE id IN $ids".query_as<Message>()?
+            let parents = sql"SELECT * FROM \"messages\" WHERE id IN $ids".query_as<Message>()?
             for row in parents { loaded.insert(row.id,row.clone()) }
             keys.clear()
         }
@@ -791,7 +817,7 @@ pub fn preload_roomupdates_by_message_id(parents: Vec<Message>) -> Map<i64,Vec<R
         if keys.len() == 400 || i+1 == parents.len() {
             if keys.is_empty() { continue }
             let ids = sql.list(keys.view_of())
-            let rows = sql"SELECT * FROM [roomupdates] WHERE [message_id] IN $ids ORDER BY id".query_as<RoomUpdate>()?
+            let rows = sql"SELECT * FROM \"roomupdates\" WHERE \"message_id\" IN $ids ORDER BY id".query_as<RoomUpdate>()?
             for row in rows {
                 let key = row.r#message_id
                 let bucket = groups.remove(key) ?? []
@@ -804,19 +830,19 @@ pub fn preload_roomupdates_by_message_id(parents: Vec<Message>) -> Map<i64,Vec<R
     groups
 }
 pub fn RoomUpdateQuery.order_message_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "message_id"; q.descending = descending }
-pub fn RoomUpdateQuery.eq_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] = $value") }
-pub fn RoomUpdateQuery.gt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] > $value") }
-pub fn RoomUpdateQuery.lt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] < $value") }
+pub fn RoomUpdateQuery.eq_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"message_id\" = $value") }
+pub fn RoomUpdateQuery.gt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"message_id\" > $value") }
+pub fn RoomUpdateQuery.lt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"message_id\" < $value") }
 pub fn RoomUpdateQuery.order_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
-pub fn RoomUpdateQuery.eq_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] = $value") }
-pub fn RoomUpdateQuery.gt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] > $value") }
-pub fn RoomUpdateQuery.lt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+pub fn RoomUpdateQuery.eq_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"id\" = $value") }
+pub fn RoomUpdateQuery.gt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"id\" > $value") }
+pub fn RoomUpdateQuery.lt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"\"id\" < $value") }
 
 pub struct RoomUpdateQuery {
     priv terms: Vec<sql.Query> = [],
     priv order: str = "id",
     priv descending: bool = false,
-    priv maximum: i64 = -1,
+    priv maximum: i64 = 9223372036854775807,
     priv skip: i64 = 0,
 }
 
@@ -828,7 +854,7 @@ pub fn RoomUpdateQuery.page(mut q: RoomUpdateQuery, size: i64, offset: i64 = 0) 
 
 pub fn RoomUpdateQuery.count(q: RoomUpdateQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let clauses = filters(q.terms)
-    sql"SELECT count(*) FROM [roomupdates] $clauses".scalar<i64>()?
+    sql"SELECT count(*) FROM \"roomupdates\" $clauses".scalar<i64>()?
 }
 
 pub fn RoomUpdateQuery.all(q: RoomUpdateQuery) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
@@ -837,7 +863,7 @@ pub fn RoomUpdateQuery.all(q: RoomUpdateQuery) -> Vec<RoomUpdate> needs { sql.Db
     let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
     let size = q.maximum
     let offset = q.skip
-    sql"SELECT * FROM [roomupdates] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<RoomUpdate>()?
+    sql"SELECT * FROM \"roomupdates\" $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<RoomUpdate>()?
 }
 
 pub fn RoomUpdateQuery.first(q: RoomUpdateQuery) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
@@ -880,24 +906,24 @@ pub struct DraftUser {
 
 // Domain operations have no HTTP dependency.
 pub fn list_users() -> Vec<User> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [users] ORDER BY id LIMIT 100".query_as<User>()?
+    sql"SELECT * FROM \"users\" ORDER BY id LIMIT 100".query_as<User>()?
 }
 
 pub fn find_users(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [users] WHERE id = $id".query_opt<User>()?
+    sql"SELECT * FROM \"users\" WHERE id = $id".query_opt<User>()?
 }
 
 pub fn save_users(id: Option<i64>, input: DraftUser) -> Option<User> needs { sql.Db } fails { sql.Error } {
     if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_name = input.r#name.clone()
     if id is .Some(key) {
-        return sql"UPDATE [users] SET [name] = $v_name WHERE id = $key RETURNING *".returning_opt<User>()?
+        return sql"UPDATE \"users\" SET \"name\" = $v_name WHERE id = $key RETURNING *".returning_opt<User>()?
     }
-    .Some(sql"INSERT INTO [users]([name]) VALUES($v_name) RETURNING *".returning_one<User>()?)
+    .Some(sql"INSERT INTO \"users\"(\"name\") VALUES($v_name) RETURNING *".returning_one<User>()?)
 }
 
 pub fn delete_users(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [users] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"users\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_users(req: http.Request, action: u32) -> http.Response
@@ -964,11 +990,11 @@ pub struct DraftRoom {
 
 // Domain operations have no HTTP dependency.
 pub fn list_rooms() -> Vec<Room> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [rooms] ORDER BY id LIMIT 100".query_as<Room>()?
+    sql"SELECT * FROM \"rooms\" ORDER BY id LIMIT 100".query_as<Room>()?
 }
 
 pub fn find_rooms(id: i64) -> Option<Room> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [rooms] WHERE id = $id".query_opt<Room>()?
+    sql"SELECT * FROM \"rooms\" WHERE id = $id".query_opt<Room>()?
 }
 
 pub fn save_rooms(id: Option<i64>, input: DraftRoom) -> Option<Room> needs { sql.Db } fails { sql.Error } {
@@ -978,13 +1004,13 @@ pub fn save_rooms(id: Option<i64>, input: DraftRoom) -> Option<Room> needs { sql
     let v_visibility = input.r#visibility.clone()
     let v_label = input.r#label.clone()
     if id is .Some(key) {
-        return sql"UPDATE [rooms] SET [name] = $v_name, [creator_id] = $v_creator_id, [visibility] = $v_visibility, [label] = $v_label WHERE id = $key RETURNING *".returning_opt<Room>()?
+        return sql"UPDATE \"rooms\" SET \"name\" = $v_name, \"creator_id\" = $v_creator_id, \"visibility\" = $v_visibility, \"label\" = $v_label WHERE id = $key RETURNING *".returning_opt<Room>()?
     }
-    .Some(sql"INSERT INTO [rooms]([name], [creator_id], [visibility], [label]) VALUES($v_name, $v_creator_id, $v_visibility, $v_label) RETURNING *".returning_one<Room>()?)
+    .Some(sql"INSERT INTO \"rooms\"(\"name\", \"creator_id\", \"visibility\", \"label\") VALUES($v_name, $v_creator_id, $v_visibility, $v_label) RETURNING *".returning_one<Room>()?)
 }
 
 pub fn delete_rooms(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [rooms] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"rooms\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_rooms(req: http.Request, action: u32) -> http.Response
@@ -1048,11 +1074,11 @@ pub struct DraftMembership {
 
 // Domain operations have no HTTP dependency.
 pub fn list_memberships() -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [memberships] ORDER BY id LIMIT 100".query_as<Membership>()?
+    sql"SELECT * FROM \"memberships\" ORDER BY id LIMIT 100".query_as<Membership>()?
 }
 
 pub fn find_memberships(id: i64) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [memberships] WHERE id = $id".query_opt<Membership>()?
+    sql"SELECT * FROM \"memberships\" WHERE id = $id".query_opt<Membership>()?
 }
 
 pub fn save_memberships(id: Option<i64>, input: DraftMembership) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
@@ -1060,13 +1086,13 @@ pub fn save_memberships(id: Option<i64>, input: DraftMembership) -> Option<Membe
     let v_room_id = input.r#room_id
     let v_user_id = input.r#user_id
     if id is .Some(key) {
-        return sql"UPDATE [memberships] SET [room_id] = $v_room_id, [user_id] = $v_user_id WHERE id = $key RETURNING *".returning_opt<Membership>()?
+        return sql"UPDATE \"memberships\" SET \"room_id\" = $v_room_id, \"user_id\" = $v_user_id WHERE id = $key RETURNING *".returning_opt<Membership>()?
     }
-    .Some(sql"INSERT INTO [memberships]([room_id], [user_id]) VALUES($v_room_id, $v_user_id) RETURNING *".returning_one<Membership>()?)
+    .Some(sql"INSERT INTO \"memberships\"(\"room_id\", \"user_id\") VALUES($v_room_id, $v_user_id) RETURNING *".returning_one<Membership>()?)
 }
 
 pub fn delete_memberships(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [memberships] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"memberships\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_memberships(req: http.Request, action: u32) -> http.Response
@@ -1135,11 +1161,11 @@ pub struct DraftMessage {
 
 // Domain operations have no HTTP dependency.
 pub fn list_messages() -> Vec<Message> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [messages] ORDER BY id LIMIT 100".query_as<Message>()?
+    sql"SELECT * FROM \"messages\" ORDER BY id LIMIT 100".query_as<Message>()?
 }
 
 pub fn find_messages(id: i64) -> Option<Message> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [messages] WHERE id = $id".query_opt<Message>()?
+    sql"SELECT * FROM \"messages\" WHERE id = $id".query_opt<Message>()?
 }
 
 pub fn save_messages(id: Option<i64>, input: DraftMessage) -> Option<Message> needs { sql.Db } fails { sql.Error } {
@@ -1149,13 +1175,13 @@ pub fn save_messages(id: Option<i64>, input: DraftMessage) -> Option<Message> ne
     let v_body = input.r#body.clone()
     let v_sent_at = input.r#sent_at
     if id is .Some(key) {
-        return sql"UPDATE [messages] SET [room_id] = $v_room_id, [creator_id] = $v_creator_id, [body] = $v_body, [sent_at] = $v_sent_at WHERE id = $key RETURNING *".returning_opt<Message>()?
+        return sql"UPDATE \"messages\" SET \"room_id\" = $v_room_id, \"creator_id\" = $v_creator_id, \"body\" = $v_body, \"sent_at\" = $v_sent_at WHERE id = $key RETURNING *".returning_opt<Message>()?
     }
-    .Some(sql"INSERT INTO [messages]([room_id], [creator_id], [body], [sent_at]) VALUES($v_room_id, $v_creator_id, $v_body, $v_sent_at) RETURNING *".returning_one<Message>()?)
+    .Some(sql"INSERT INTO \"messages\"(\"room_id\", \"creator_id\", \"body\", \"sent_at\") VALUES($v_room_id, $v_creator_id, $v_body, $v_sent_at) RETURNING *".returning_one<Message>()?)
 }
 
 pub fn delete_messages(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [messages] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"messages\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_messages(req: http.Request, action: u32) -> http.Response
@@ -1221,11 +1247,11 @@ pub struct DraftDirect {
 
 // Domain operations have no HTTP dependency.
 pub fn list_directs() -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [directs] ORDER BY id LIMIT 100".query_as<Direct>()?
+    sql"SELECT * FROM \"directs\" ORDER BY id LIMIT 100".query_as<Direct>()?
 }
 
 pub fn find_directs(id: i64) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [directs] WHERE id = $id".query_opt<Direct>()?
+    sql"SELECT * FROM \"directs\" WHERE id = $id".query_opt<Direct>()?
 }
 
 pub fn save_directs(id: Option<i64>, input: DraftDirect) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
@@ -1233,13 +1259,13 @@ pub fn save_directs(id: Option<i64>, input: DraftDirect) -> Option<Direct> needs
     let v_room_id = input.r#room_id
     let v_participant_key = input.r#participant_key.clone()
     if id is .Some(key) {
-        return sql"UPDATE [directs] SET [room_id] = $v_room_id, [participant_key] = $v_participant_key WHERE id = $key RETURNING *".returning_opt<Direct>()?
+        return sql"UPDATE \"directs\" SET \"room_id\" = $v_room_id, \"participant_key\" = $v_participant_key WHERE id = $key RETURNING *".returning_opt<Direct>()?
     }
-    .Some(sql"INSERT INTO [directs]([room_id], [participant_key]) VALUES($v_room_id, $v_participant_key) RETURNING *".returning_one<Direct>()?)
+    .Some(sql"INSERT INTO \"directs\"(\"room_id\", \"participant_key\") VALUES($v_room_id, $v_participant_key) RETURNING *".returning_one<Direct>()?)
 }
 
 pub fn delete_directs(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [directs] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"directs\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_directs(req: http.Request, action: u32) -> http.Response
@@ -1306,11 +1332,11 @@ pub struct DraftRoomUpdate {
 
 // Domain operations have no HTTP dependency.
 pub fn list_roomupdates() -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [roomupdates] ORDER BY id LIMIT 100".query_as<RoomUpdate>()?
+    sql"SELECT * FROM \"roomupdates\" ORDER BY id LIMIT 100".query_as<RoomUpdate>()?
 }
 
 pub fn find_roomupdates(id: i64) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [roomupdates] WHERE id = $id".query_opt<RoomUpdate>()?
+    sql"SELECT * FROM \"roomupdates\" WHERE id = $id".query_opt<RoomUpdate>()?
 }
 
 pub fn save_roomupdates(id: Option<i64>, input: DraftRoomUpdate) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
@@ -1318,13 +1344,13 @@ pub fn save_roomupdates(id: Option<i64>, input: DraftRoomUpdate) -> Option<RoomU
     let v_room_id = input.r#room_id
     let v_message_id = input.r#message_id
     if id is .Some(key) {
-        return sql"UPDATE [roomupdates] SET [room_id] = $v_room_id, [message_id] = $v_message_id WHERE id = $key RETURNING *".returning_opt<RoomUpdate>()?
+        return sql"UPDATE \"roomupdates\" SET \"room_id\" = $v_room_id, \"message_id\" = $v_message_id WHERE id = $key RETURNING *".returning_opt<RoomUpdate>()?
     }
-    .Some(sql"INSERT INTO [roomupdates]([room_id], [message_id]) VALUES($v_room_id, $v_message_id) RETURNING *".returning_one<RoomUpdate>()?)
+    .Some(sql"INSERT INTO \"roomupdates\"(\"room_id\", \"message_id\") VALUES($v_room_id, $v_message_id) RETURNING *".returning_one<RoomUpdate>()?)
 }
 
 pub fn delete_roomupdates(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM [roomupdates] WHERE id = $id".exec()? > 0
+    sql"DELETE FROM \"roomupdates\" WHERE id = $id".exec()? > 0
 }
 
 priv fn handle_roomupdates(req: http.Request, action: u32) -> http.Response
@@ -1382,7 +1408,7 @@ pub fn parent_rooms_creator_id(row: Room) -> Option<User> needs { sql.Db } fails
 }
 
 pub fn rooms_by_creator_id(id: i64) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [rooms] WHERE [creator_id] = $id ORDER BY id DESC LIMIT 100".query_as<Room>()?
+    sql"SELECT * FROM \"rooms\" WHERE \"creator_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Room>()?
 }
 
 priv fn handle_parent_rooms_creator_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1407,7 +1433,7 @@ pub fn parent_memberships_room_id(row: Membership) -> Option<Room> needs { sql.D
 }
 
 pub fn memberships_by_room_id(id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [memberships] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<Membership>()?
+    sql"SELECT * FROM \"memberships\" WHERE \"room_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Membership>()?
 }
 
 priv fn handle_parent_memberships_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1432,7 +1458,7 @@ pub fn parent_memberships_user_id(row: Membership) -> Option<User> needs { sql.D
 }
 
 pub fn memberships_by_user_id(id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [memberships] WHERE [user_id] = $id ORDER BY id DESC LIMIT 100".query_as<Membership>()?
+    sql"SELECT * FROM \"memberships\" WHERE \"user_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Membership>()?
 }
 
 priv fn handle_parent_memberships_user_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1457,7 +1483,7 @@ pub fn parent_messages_room_id(row: Message) -> Option<Room> needs { sql.Db } fa
 }
 
 pub fn messages_by_room_id(id: i64) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [messages] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<Message>()?
+    sql"SELECT * FROM \"messages\" WHERE \"room_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Message>()?
 }
 
 priv fn handle_parent_messages_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1482,7 +1508,7 @@ pub fn parent_messages_creator_id(row: Message) -> Option<User> needs { sql.Db }
 }
 
 pub fn messages_by_creator_id(id: i64) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [messages] WHERE [creator_id] = $id ORDER BY id DESC LIMIT 100".query_as<Message>()?
+    sql"SELECT * FROM \"messages\" WHERE \"creator_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Message>()?
 }
 
 priv fn handle_parent_messages_creator_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1507,7 +1533,7 @@ pub fn parent_directs_room_id(row: Direct) -> Option<Room> needs { sql.Db } fail
 }
 
 pub fn directs_by_room_id(id: i64) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [directs] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<Direct>()?
+    sql"SELECT * FROM \"directs\" WHERE \"room_id\" = $id ORDER BY id DESC LIMIT 100".query_as<Direct>()?
 }
 
 priv fn handle_parent_directs_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1532,7 +1558,7 @@ pub fn parent_roomupdates_room_id(row: RoomUpdate) -> Option<Room> needs { sql.D
 }
 
 pub fn roomupdates_by_room_id(id: i64) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [roomupdates] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
+    sql"SELECT * FROM \"roomupdates\" WHERE \"room_id\" = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
 }
 
 priv fn handle_parent_roomupdates_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
@@ -1557,7 +1583,7 @@ pub fn parent_roomupdates_message_id(row: RoomUpdate) -> Option<Message> needs {
 }
 
 pub fn roomupdates_by_message_id(id: i64) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM [roomupdates] WHERE [message_id] = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
+    sql"SELECT * FROM \"roomupdates\" WHERE \"message_id\" = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
 }
 
 priv fn handle_parent_roomupdates_message_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {

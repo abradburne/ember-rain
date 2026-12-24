@@ -1973,4 +1973,4 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "c8a38baf9fc045bbc24781cadf7f7ae5bf433c1aec6c28e057ba1de361050a99"
+priv const VIEW_VERSION: str = "6fffb59a2cceac89570b0bda98c99affaf404477756ac3ff30dec8093e8741ee"

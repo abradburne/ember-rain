@@ -1,3 +1,6 @@
 .blood/
 rain.db*
 rain-app
+.env
+deploy/app.env
+rain-release.json

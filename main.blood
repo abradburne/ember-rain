@@ -29,6 +29,41 @@ priv fn database_error(_err: sql.Error) -> http.Response {
     http.Response.error_json(500, "database_error", "Query failed")
 }
 
+priv fn run_app(args: Vec<str>, dev: bool, production: bool) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
+    let before = applied_count()?
+    let total = migrations().len()
+    let database = database_name()
+    if args.len() == 1 && args[0] == "ready" { return readiness()? }
+    if args.len() == 1 && args[0] == "metrics" { return metrics()? }
+    if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
+        if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
+        let current = applied_count()?
+        std.sys.Stdio.write_out("{\"ok\":true,\"database\":\"$database\",\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
+    } else if before != total {
+        std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
+        return 1u8
+    } else if !args.is_empty() && args[0] == "jobs" {
+        return jobs_command(args)?
+    } else {
+        provide { RainApp } {
+            std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
+            rain_serve(dev,production) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
+                    return 1u8
+                },
+                SessionConfigError.Invalid => return 1u8,
+                conflict => {
+                    std.sys.Stdio.eprintln("Rain • ${std.text.show(conflict)}")
+                    return 1u8
+                },
+            }
+        }
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -36,45 +71,28 @@ pub fn main() -> u8 {
         let production = env == "production"
         let dev = args.len() == 1 && args[0] == "dev"
         let path = std.sys.Env.var("RAIN_DB") ?? "rain.db"
-        if (env != "development" && !production) || path.is_empty() || (production && (dev || !path.starts_with("/"))) {
-            std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires an absolute RAIN_DB and separate serve and jobs worker processes.")
+        let url = std.sys.Env.var("RAIN_DATABASE_URL")
+        if url is .Some(value) {
+            if std.sys.Env.var("RAIN_DB").is_some() || value.contains("#") || (!value.starts_with("postgres://") && !value.starts_with("postgresql://")) || (production && (value.split("?").len() != 2 || !value.ends_with("?sslmode=verify-full"))) {
+                std.sys.Stdio.eprintln("Set only RAIN_DATABASE_URL for PostgreSQL. Production requires ?sslmode=verify-full.")
+                return 1u8
+            }
+        }
+        if (env != "development" && !production) || path.is_empty() || (production && (dev || (url.is_none() && !path.starts_with("/")))) {
+            std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires PostgreSQL or an absolute RAIN_DB and separate serve and jobs worker processes.")
             return 1u8
         }
-        if !args.is_empty() && args[0] != "jobs" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status")) {
-            std.sys.Stdio.eprintln("Expected dev, serve, status, migrate or jobs")
+        if !args.is_empty() && args[0] != "jobs" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status" && args[0] != "ready" && args[0] != "metrics")) {
+            std.sys.Stdio.eprintln("Expected dev, serve, status, ready, metrics, migrate or jobs")
             return 1u8
         }
         let code: u8 = try {
-            provide { sql.sqlite.Open(path, .{}) } {
-                if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
-                let before = applied_count()?
-                let total = migrations().len()
-                if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
-                    if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
-                    let current = applied_count()?
-                    std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
-                } else if before != total {
-                    std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
-                    return 1u8
-                } else if !args.is_empty() && args[0] == "jobs" {
-                    return jobs_command(args)?
-                } else {
-                    provide { RainApp } {
-                        std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
-                        rain_serve(dev,production) catch {
-                            std.sys.IoError { .. } => {
-                                std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
-                                return 1u8
-                            },
-                            SessionConfigError.Invalid => return 1u8,
-                            conflict => {
-                                std.sys.Stdio.eprintln("Rain • ${std.text.show(conflict)}")
-                                return 1u8
-                            },
-                        }
-                    }
-                }
-                0u8
+            if url is .Some(value) {
+                let pool = sql.pg.Pool.open_url(value)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } { run_app(args,dev,production)? }
+            } else {
+                provide { sql.sqlite.Open(path, .{}) } { run_app(args,dev,production)? }
             }
         } catch {
             err => {

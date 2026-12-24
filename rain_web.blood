@@ -55,16 +55,16 @@ priv struct CredentialRow {
 }
 
 priv fn web_schema() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_accounts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rain_sessions(token TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES rain_accounts(id), expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_expiry ON rain_sessions(expires)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_revocations(token TEXT PRIMARY KEY,expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_revoked_expiry ON rain_revocations(expires)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_flash(token TEXT PRIMARY KEY,message TEXT NOT NULL,expires INTEGER NOT NULL)")?
     activity_schema()?
 }
 
 /// Use a stable, positive, increasing event id within each topic.
 /// Authorize the topic in the application before reading or changing state.
 priv fn activity_schema() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_subscriptions(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,preference TEXT NOT NULL DEFAULT '',through_id INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,topic)); CREATE TABLE IF NOT EXISTS rain_pending(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,event_id INTEGER NOT NULL,alert INTEGER NOT NULL,PRIMARY KEY(account_id,topic,event_id))")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_subscriptions(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,preference TEXT NOT NULL DEFAULT '',through_id INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,topic)); CREATE TABLE IF NOT EXISTS rain_pending(account_id INTEGER NOT NULL REFERENCES rain_accounts(id) ON DELETE CASCADE,topic INTEGER NOT NULL,event_id INTEGER NOT NULL,alert INTEGER NOT NULL,PRIMARY KEY(account_id,topic,event_id))")?
 }
 
 @derive(std.Json, sql.Row)
@@ -77,7 +77,7 @@ pub struct Activity {
 }
 
 priv fn activity(account: i64, topic: i64, fallback: str) -> Activity needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) AS unread,coalesce(sum(alert),0) AS alerts,coalesce(min(event_id),0) AS first_id,coalesce(max(event_id),0) AS latest_id,coalesce((SELECT nullif(preference,'') FROM rain_subscriptions WHERE account_id=$account AND topic=$topic),$fallback) AS preference FROM rain_pending WHERE account_id=$account AND topic=$topic".query_opt<Activity>()? ?? fail sql.Error.Internal
+    sql"SELECT count(*) AS unread,CAST(coalesce(sum(alert),0) AS BIGINT) AS alerts,coalesce(min(event_id),0) AS first_id,coalesce(max(event_id),0) AS latest_id,coalesce((SELECT nullif(preference,'') FROM rain_subscriptions WHERE account_id=$account AND topic=$topic),$fallback) AS preference FROM rain_pending WHERE account_id=$account AND topic=$topic".query_opt<Activity>()? ?? fail sql.Error.Internal
 }
 
 priv fn set_preference(account: i64, topic: i64, value: str) needs { sql.Db } fails { sql.Error } {
@@ -96,7 +96,7 @@ priv fn record_activity(account: i64, topic: i64, event: i64, actor: i64, target
 /// Call within a write transaction after validating the event belongs to the topic.
 priv fn read_through(account: i64, topic: i64, event: i64) needs { sql.Db } fails { sql.Error } {
     if event <= 0 { fail sql.Error.Usage }
-    let _ = sql"INSERT INTO rain_subscriptions(account_id,topic,through_id) VALUES($account,$topic,$event) ON CONFLICT(account_id,topic) DO UPDATE SET through_id=max(through_id,excluded.through_id)".exec()?
+    let _ = sql"INSERT INTO rain_subscriptions(account_id,topic,through_id) VALUES($account,$topic,$event) ON CONFLICT(account_id,topic) DO UPDATE SET through_id=excluded.through_id WHERE rain_subscriptions.through_id<excluded.through_id".exec()?
     let _ = sql"DELETE FROM rain_pending WHERE account_id=$account AND topic=$topic AND event_id<=$event".exec()?
 }
 
@@ -233,7 +233,7 @@ priv layer CookieSessions(move key: Vec<u8>): Sessions needs { sql.Db, std.sys.C
         if open_session(key,raw) is .Some(c) {
             let token = fingerprint(raw)
             let expires = c.expires
-            let _ = sql"INSERT OR IGNORE INTO rain_revocations(token,expires) VALUES($token,$expires)".exec()?
+            let _ = sql"INSERT INTO rain_revocations(token,expires) VALUES($token,$expires) ON CONFLICT DO NOTHING".exec()?
         }
     }
 }
@@ -696,12 +696,33 @@ priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } 
     b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
 }
 
-priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
+priv fn observe(start: u64, route: u32, status: u16, request_id: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now() - start) / 1000
+    let at = job_clock()
+    std.sys.Stdio.eprintln("{\"event\":\"http.request\",\"at\":$at,\"request_id\":\"$request_id\",\"route\":$route,\"status\":$status,\"duration_us\":$elapsed}")
+}
+
+priv fn probe() -> http.Response needs { sql.Db } {
+    if ready() ?? false { return http.Response.text(200,"ready") }
+    http.Response.text(503,"unavailable")
+}
+
+priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live, std.sys.Stdio } {
+    let serial: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+        b.add_endpoint(http.get_route("/_rain/live"),900007)?
+        b.add_endpoint(http.get_route("/_rain/ready"),900008)?
+    }
     fn check_head(req: http.Request) -> http.HeadVerdict {
         http.HeadVerdict.for_head(req.head())
     }
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let start = std.sys.Clock.now()
+        serial.set(serial.get()+1)
+        let n = serial.get()
+        let request_id = "$start-$n"
+        let route = req.route_id()
         let token = session_key(req)
         let socket = req.route_id() == 900005
         let origin = req.header("origin") ?? ""
@@ -709,6 +730,8 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
         let response = if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { error }
+        else if route == 900007 { http.Response.text(200,"live") }
+        else if route == 900008 { probe() }
         else if socket {
             let raw = req.param(0) ?? ""
             let account = match Sessions.resolve(token) ?? .None {
@@ -720,6 +743,7 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
             if account > 0 && (watch.personal || watch.topic >= 0) && req.method() == .Get && req.head().is_upgrade() && std.text.lower(req.header("upgrade") ?? "") == "websocket"
                 && (req.header("sec-websocket-version") ?? "") == "13" && !http.websocket_accept_key(key).is_empty()
                 && subscribed(watch) && Live.reserve(id, move watch) && http.write_websocket_upgrade(mut tx,key,"",date) {
+                observe(start,route,101,request_id)
                 return .UpgradeDetach
             }
             forbidden()
@@ -730,7 +754,8 @@ priv layer RainStream(expected: str, authority: str, production: bool): http.Str
             }
         }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
-        http.write_response(mut tx,response.with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
+        observe(start,route,response.status,request_id)
+        http.write_response(mut tx,response.with_header("X-Request-ID",request_id).with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
         .Respond
     }
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
@@ -760,7 +785,7 @@ priv fn origin_host(origin: str) -> Option<str> {
     .Some(authority)
 }
 
-priv fn dev_jobs(now: i64) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+priv fn dev_jobs(now: i64) needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
     heartbeat("",now)?
     for _ in 0..8 {
         let report = run_one("",now)?

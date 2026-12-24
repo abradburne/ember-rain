@@ -1,5 +1,41 @@
 namespace app
 
+priv fn database_name() -> str needs { sql.Db } {
+    if sql.Db.dialect() is .Postgres { "postgres" } else { "sqlite" }
+}
+
+priv fn ready() -> bool needs { sql.Db } fails { sql.Error } {
+    if applied_count()? != migrations().len() { return false }
+    let _ = sql"SELECT count(*) FROM rain_jobs,rain_ticks,rain_workers WHERE 1=0".scalar<i64>()?
+    true
+}
+
+priv fn readiness() -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let ok = ready()?
+    let database = database_name()
+    std.sys.Stdio.write_out("{\"ready\":$ok,\"database\":\"$database\"}\n") ?? return 1u8
+    if ok { 0u8 } else { 1u8 }
+}
+
+@derive(sql.Row,std.Json)
+priv struct QueueMetric {
+    queue: str, state: str, total: i64, attempts: i64, due: i64, expired: i64, lag_seconds: i64,
+}
+
+priv fn metrics() -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Clock } fails { sql.Error } {
+    let now = job_clock()
+    let db = database_name()
+    let queues = queue_metrics(now)?
+    let seen = sql"SELECT coalesce(max(seen_at),0) FROM rain_workers".scalar<i64>()?
+    let data = std.json.encode(queues)
+    std.sys.Stdio.write_out("{\"schema_version\":1,\"database\":\"$db\",\"now\":$now,\"last_heartbeat\":$seen,\"queues\":$data}\n") ?? return 1u8
+    0u8
+}
+
+priv fn queue_metrics(now: i64) -> Vec<QueueMetric> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT queue,state,count(*) AS total,CAST(sum(attempt) AS BIGINT) AS attempts,count(CASE WHEN state IN ('scheduled','available','retryable') AND run_at<=$now THEN 1 END) AS due,count(CASE WHEN state='executing' AND lease_until<=$now THEN 1 END) AS expired,max(CASE WHEN state IN ('scheduled','available','retryable') AND run_at<$now THEN $now-run_at ELSE 0 END) AS lag_seconds FROM rain_jobs GROUP BY queue,state ORDER BY queue,state".query_as<QueueMetric>()?
+}
+
 // Unix seconds. Only identifiers and status metadata appear in operator output.
 @derive(std.Json)
 pub struct JobSpec {
@@ -37,7 +73,7 @@ pub struct Schedule {
 }
 
 priv fn job_schema() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS rain_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, worker TEXT NOT NULL, args TEXT NOT NULL, dedup TEXT NOT NULL, priority INTEGER NOT NULL, state TEXT NOT NULL, run_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_ready ON rain_jobs(state,queue,run_at,priority); CREATE UNIQUE INDEX IF NOT EXISTS rain_active ON rain_jobs(queue,worker,dedup) WHERE dedup<>'' AND state IN ('available','scheduled','executing','retryable'); CREATE TABLE IF NOT EXISTS rain_ticks(name TEXT PRIMARY KEY, bucket INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_workers(queue TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")?
+    infrastructure("CREATE TABLE IF NOT EXISTS rain_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, worker TEXT NOT NULL, args TEXT NOT NULL, dedup TEXT NOT NULL, priority INTEGER NOT NULL, state TEXT NOT NULL, run_at INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS rain_ready ON rain_jobs(state,queue,run_at,priority); CREATE UNIQUE INDEX IF NOT EXISTS rain_active ON rain_jobs(queue,worker,dedup) WHERE dedup<>'' AND state IN ('available','scheduled','executing','retryable'); CREATE TABLE IF NOT EXISTS rain_ticks(name TEXT PRIMARY KEY, bucket INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS rain_workers(queue TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")?
 }
 
 pub fn enqueue(spec: JobSpec, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -51,7 +87,7 @@ pub fn enqueue(spec: JobSpec, now: i64) -> i64 needs { sql.Db } fails { sql.Erro
     let _ = std.json.Doc.parse(args) ?? fail sql.Error.Usage
     let due = if spec.run_at > now { spec.run_at } else { now }
     let state = if due > now { "scheduled" } else { "available" }
-    sql"INSERT INTO rain_jobs(queue,worker,args,dedup,priority,state,run_at,max_attempts,updated_at) VALUES($queue,$worker,$args,$key,$priority,$state,$due,$maximum,$now) ON CONFLICT DO UPDATE SET dedup=excluded.dedup RETURNING id".scalar<i64>()?
+    sql"INSERT INTO rain_jobs(queue,worker,args,dedup,priority,state,run_at,max_attempts,updated_at) VALUES($queue,$worker,$args,$key,$priority,$state,$due,$maximum,$now) ON CONFLICT(queue,worker,dedup) WHERE dedup<>'' AND state IN ('available','scheduled','executing','retryable') DO UPDATE SET dedup=excluded.dedup RETURNING id".scalar<i64>()?
 }
 
 // Coalesce missed intervals into a single current tick. Advance and enqueue atomically.
@@ -71,7 +107,8 @@ priv fn schedule_tick(s: Schedule, now: i64) -> bool needs { sql.Db } fails { sq
 priv fn claim_job(queue: str, now: i64) -> Option<Job> needs { sql.Db } fails { sql.Error } {
     let lease = now + 60
     let _ = sql"UPDATE rain_jobs SET state='discarded',error='lease_expired',updated_at=$now,lease_until=0 WHERE state='executing' AND lease_until<=$now AND attempt>=max_attempts AND ($queue='' OR queue=$queue)".exec()?
-    sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id=(SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT 1) RETURNING *".returning_opt<Job>()?
+    let lock = if sql.Db.dialect() is .Postgres { sql.frag("FOR UPDATE SKIP LOCKED") } else { sql.frag("") }
+    sql"UPDATE rain_jobs SET state='executing',attempt=attempt+1,lease_until=$lease,updated_at=$now WHERE id=(SELECT id FROM rain_jobs WHERE ($queue='' OR queue=$queue) AND attempt<max_attempts AND ((state IN ('available','retryable','scheduled') AND run_at<=$now) OR (state='executing' AND lease_until<=$now)) ORDER BY priority,run_at,id LIMIT 1 $lock) RETURNING *".returning_opt<Job>()?
 }
 
 priv fn finish_job(job: Job, now: i64, problem: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -91,7 +128,7 @@ priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Err
     let attempt = job.attempt
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         provide { sql.InTx(tx.id()) } {
-            let active = sql"SELECT count(*) FROM rain_jobs WHERE id=$id AND attempt=$attempt AND state='executing' AND lease_until>$now".scalar<i64>()? == 1
+            let active = sql"UPDATE rain_jobs SET updated_at=$now WHERE id=$id AND attempt=$attempt AND state='executing' AND lease_until>$now".exec()? == 1
             if active {
                 perform_job(job,now)?
                 if !finish_job(job,now,"")? { fail sql.Error.Internal }
@@ -101,18 +138,19 @@ priv fn execute_job(job: Job, now: i64) -> bool needs { sql.Db } fails { sql.Err
     })?
 }
 
-@derive(std.Json, Copy)
-priv struct RunReport { id: i64, attempt: i64, completed: bool }
+@derive(std.Json)
+priv struct RunReport { id: i64, attempt: i64, completed: bool, at: i64, duration_us: u64, event: str = "job.run" }
 
-priv fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db } fails { sql.Error } {
-    let .Some(job) = claim_job(queue,now)? else { return RunReport { id:0,attempt:0,completed:false } }
+priv fn run_one(queue: str, now: i64) -> RunReport needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    let .Some(job) = claim_job(queue,now)? else { return RunReport { id:0,attempt:0,completed:false,at:now,duration_us:0 } }
     let done = execute_job(job,now) catch {
         err => {
             let _ = finish_job(job,now,std.text.show(err))?
             false
         },
     }
-    RunReport { id:job.id,attempt:job.attempt,completed:done }
+    RunReport { id:job.id,attempt:job.attempt,completed:done,at:now,duration_us:(std.sys.Clock.now()-start)/1000 }
 }
 
 priv fn heartbeat(queue: str, now: i64) needs { sql.Db } fails { sql.Error } {
@@ -139,7 +177,7 @@ priv fn modify_job(id: i64, action: str, now: i64) -> bool needs { sql.Db } fail
         return sql"UPDATE rain_jobs SET state='cancelled',updated_at=$now,lease_until=0 WHERE id=$id AND state IN ('scheduled','available','retryable','executing')".exec()? == 1
     }
     if action == "retry" {
-        return sql"UPDATE rain_jobs SET state='available',updated_at=$now,run_at=$now,max_attempts=max(max_attempts,attempt+1) WHERE id=$id AND state IN ('discarded','retryable','cancelled')".exec()? == 1
+        return sql"UPDATE rain_jobs SET state='available',updated_at=$now,run_at=$now,max_attempts=CASE WHEN attempt>=max_attempts THEN attempt+1 ELSE max_attempts END WHERE id=$id AND state IN ('discarded','retryable','cancelled')".exec()? == 1
     }
     false
 }

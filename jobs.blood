@@ -36,5 +36,5 @@ priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn seed_updates() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("INSERT OR IGNORE INTO roomupdates(room_id,message_id) SELECT room_id,max(id) FROM messages GROUP BY room_id")?
+    sql.exec_script("INSERT INTO roomupdates(room_id,message_id) SELECT room_id,max(id) FROM messages GROUP BY room_id ON CONFLICT DO NOTHING")?
 }

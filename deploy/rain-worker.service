@@ -1,0 +1,26 @@
+[Unit]
+Description=Rain worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rain
+Group=rain
+UMask=0077
+WorkingDirectory=/opt/rain/current
+StateDirectory=rain
+StateDirectoryMode=0700
+EnvironmentFile=/etc/rain/app.env
+Environment=RAIN_ENV=production
+ExecStartPre=/opt/rain/current/rain-app ready
+ExecStart=/opt/rain/current/rain-app jobs worker
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

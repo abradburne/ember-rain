@@ -116,3 +116,25 @@ test "bulk insertion validates every draft and rolls back earlier inserts" {
         assert insert_all_users([DraftUser { name:"One" },DraftUser { name:"Two" }])?.len() == 2
     }
 }
+
+test "readiness detects drift and queue telemetry excludes arguments and future lag" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert probe().status == 503
+        migrate()?
+        web_schema()?
+        assert probe().status == 200
+        let _ = enqueue(JobSpec { worker:"bump",args:r#"{"private":"hidden"}"# },10)?
+        let _ = enqueue(JobSpec { worker:"later",run_at:100 },10)?
+        let reports = queue_metrics(40)?
+        assert reports.len() == 2
+        assert reports[0].due == 1
+        assert reports[0].lag_seconds == 30
+        assert reports[1].due == 0
+        assert reports[1].lag_seconds == 0
+        assert !std.json.encode(reports).contains("hidden")
+        let _ = claim_job("",40)?
+        assert queue_metrics(101)?[0].expired == 1
+        sql.exec_script("UPDATE schema_migrations SET checksum='drift' WHERE version=1")?
+        assert probe().status == 503
+    }
+}
