@@ -185,7 +185,7 @@ async function api(path,data,method='POST'){
 }
 function watch(topic){
   if(sockets.has(topic)||stopped)return
-  const ws=new WebSocket('ws://'+location.host+'/live/'+topic)
+  const ws=new WebSocket('/live/'+topic)
   sockets.set(topic,ws)
   ws.onmessage=()=>refresh().catch(warn)
   ws.onclose=()=>{
@@ -1973,4 +1973,4 @@ priv fn web_contract() -> str { r#####"{
   }
 }"##### }
 
-priv const VIEW_VERSION: str = "0d22340dc3f0a4162ee643f3aa51c85a50802045cbf9d745843340033a7304d9"
+priv const VIEW_VERSION: str = "c8a38baf9fc045bbc24781cadf7f7ae5bf433c1aec6c28e057ba1de361050a99"

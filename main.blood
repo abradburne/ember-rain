@@ -32,21 +32,36 @@ priv fn database_error(_err: sql.Error) -> http.Response {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let env = std.sys.Env.var("RAIN_ENV") ?? "development"
+        let production = env == "production"
+        let dev = args.len() == 1 && args[0] == "dev"
+        let path = std.sys.Env.var("RAIN_DB") ?? "rain.db"
+        if (env != "development" && !production) || path.is_empty() || (production && (dev || !path.starts_with("/"))) {
+            std.sys.Stdio.eprintln("Set RAIN_ENV to development or production. Production requires an absolute RAIN_DB and separate serve and jobs worker processes.")
+            return 1u8
+        }
+        if !args.is_empty() && args[0] != "jobs" && (args.len() != 1 || (args[0] != "serve" && args[0] != "dev" && args[0] != "migrate" && args[0] != "status")) {
+            std.sys.Stdio.eprintln("Expected dev, serve, status, migrate or jobs")
+            return 1u8
+        }
         let code: u8 = try {
-            provide { sql.sqlite.Open("rain.db", .{}) } {
+            provide { sql.sqlite.Open(path, .{}) } {
+                if dev { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
                 let before = applied_count()?
                 let total = migrations().len()
                 if args.len() == 1 && (args[0] == "migrate" || args[0] == "status") {
-                    if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()? }
+                    if args[0] == "migrate" { migrate()?; web_schema()?; grant_open_rooms()?; seed_updates()? }
                     let current = applied_count()?
                     std.sys.Stdio.write_out("{\"ok\":true,\"applied\":$current,\"pending\":${total - current},\"changed\":${current - before}}\n") ?? return 1u8
                 } else if before != total {
                     std.sys.Stdio.eprintln("Pending migrations. Run rain migrate")
                     return 1u8
+                } else if !args.is_empty() && args[0] == "jobs" {
+                    return jobs_command(args)?
                 } else {
                     provide { RainApp } {
                         std.sys.Stdio.eprintln("Rain • http://127.0.0.1:3000")
-                        rain_serve() catch {
+                        rain_serve(dev,production) catch {
                             std.sys.IoError { .. } => {
                                 std.sys.Stdio.eprintln("Rain • Cannot serve on 127.0.0.1:3000")
                                 return 1u8

@@ -451,28 +451,6 @@ priv fn csrf_valid(req: http.Request, raw: str) -> bool {
     !expected.is_empty() && std.crypto.ct_eq(expected,sent)
 }
 
-@derive(std.Json)
-pub struct FieldError { pub field: str, pub code: str }
-
-@derive(std.Json)
-pub struct Validation { pub errors: Vec<FieldError> = [] }
-
-pub fn Validation.require(mut v: Validation, field: str, valid: bool, code: str) {
-    if !valid { v.errors.push(FieldError { field: field.clone(), code: code.clone() }) }
-}
-
-pub fn Validation.length(mut v: Validation, field: str, value: str, min: u64, max: u64) {
-    if value.len() < min { v.require(field,false,"too_short") }
-    if value.len() > max { v.require(field,false,"too_long") }
-}
-
-@derive(std.Json)
-priv struct InvalidFields { code: str, message: str, errors: Vec<FieldError> }
-
-pub fn Validation.response(v: Validation) -> http.Response {
-    http.Response.json(422,InvalidFields { code: "validation", message: "Check the request fields", errors: v.errors.clone() })
-}
-
 priv fn signup(name: str, salt: str, digest: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO rain_accounts(name,salt,digest) VALUES($name,$salt,$digest)".exec()?
     let id = sql"SELECT id FROM rain_accounts WHERE name=$name".scalar<i64>()?
@@ -706,18 +684,20 @@ priv layer LiveHub: Live needs { Sessions, std.sys.Net, std.sys.Clock, sql.Db } 
     }
 }
 
-priv layer RainStream: http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let routes = endpoints()
-        for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
-        b.add_endpoint(http.get_route("/auth/csrf"),900006)?
-        contract_routes(mut b)?
-        b.add_endpoint(http.post_route("/auth/register"),900001)?
-        b.add_endpoint(http.post_route("/auth/login"),900002)?
-        b.add_endpoint(http.post_route("/auth/logout"),900003)?
-        b.add_endpoint(http.get_route("/auth/me"),900004)?
-        b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
-    }
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let routes = endpoints()
+    for i in 0..routes.len() { b.add_endpoint(routes[i],i.to_u32())? }
+    b.add_endpoint(http.get_route("/auth/csrf"),900006)?
+    contract_routes(mut b)?
+    b.add_endpoint(http.post_route("/auth/register"),900001)?
+    b.add_endpoint(http.post_route("/auth/login"),900002)?
+    b.add_endpoint(http.post_route("/auth/logout"),900003)?
+    b.add_endpoint(http.get_route("/auth/me"),900004)?
+    b.add_endpoint(http.get_route("/live/{topic}"),900005,.Upgrade)?
+}
+
+priv layer RainStream(expected: str, authority: str, production: bool): http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
     fn check_head(req: http.Request) -> http.HeadVerdict {
         http.HeadVerdict.for_head(req.head())
     }
@@ -726,7 +706,7 @@ priv layer RainStream: http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, s
         let socket = req.route_id() == 900005
         let origin = req.header("origin") ?? ""
         let host = req.header("host") ?? ""
-        let response = if host != "127.0.0.1:3000" || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != "http://127.0.0.1:3000") {
+        let response = if host != authority || ((socket || (req.method() != .Get && req.method() != .Head)) && origin != expected) {
             forbidden()
         } else if http.unmatched_response(req) is .Some(error) { error }
         else if socket {
@@ -744,6 +724,11 @@ priv layer RainStream: http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, s
             }
             forbidden()
         } else { guarded(req,token) }
+        if production {
+            if response.header("Set-Cookie") is .Some(cookie) {
+                response = response.with_header("Set-Cookie","$cookie; Secure")
+            }
+        }
         let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
         http.write_response(mut tx,response.with_header("Cache-Control","private, no-store").with_header("X-Content-Type-Options","nosniff").with_header("X-Frame-Options","DENY"),date,close,mode)
         .Respond
@@ -755,10 +740,48 @@ priv layer RainStream: http.StreamApp needs { Sessions, sql.Db, std.sys.Clock, s
 @derive(Copy)
 priv enum SessionConfigError { Invalid }
 
-priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+priv fn origin_host(origin: str) -> Option<str> {
+    if !origin.starts_with("https://") || origin.len() < 9 || origin.len() > 261 { return .None }
+    let authority = origin[8..].clone()
+    let chunks = authority.split(":")
+    if chunks.len() > 2 { return .None }
+    if chunks.len() == 2 {
+        let port = std.num.parse_i64(chunks[1]) ?? return .None
+        if port < 1 || port > 65535 || port == 443 || std.text.show(port) != chunks[1] { return .None }
+    }
+    let host = chunks[0].clone()
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return .None }
+    }
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return .None }
+    }
+    .Some(authority)
+}
+
+priv fn dev_jobs(now: i64) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    heartbeat("",now)?
+    for _ in 0..8 {
+        let report = run_one("",now)?
+        if report.id == 0 { break }
+        std.sys.Stdio.eprintln(std.json.encode(report))
+    }
+}
+
+priv fn rain_serve(dev: bool, production: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, SessionConfigError } {
+    let origin = if production { std.sys.Env.var("RAIN_ORIGIN") ?? "" } else { "http://127.0.0.1:3000" }
+    let host = "127.0.0.1:3000"
+    if production {
+        let .Some(allowed) = origin_host(origin) else {
+            std.sys.Stdio.eprintln("Production requires RAIN_ORIGIN=https://your.domain and a local TLS proxy")
+            fail SessionConfigError.Invalid
+        }
+        host = allowed.clone()
+    }
     let store = std.sys.Env.var("RAIN_SESSION_STORE") ?? "database"
     if store == "database" {
-        provide { DatabaseSessions } { serve_sessions()? }
+        provide { DatabaseSessions } { serve_sessions(dev,production,origin,host)? }
         return
     }
     if store == "cookie" {
@@ -766,7 +789,7 @@ priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, s
         if encoded.len() == 64 {
             let key = std.enc.hex_decode_vec(encoded) ?? []
             if key.len() == 32 {
-                provide { CookieSessions(move key) } { serve_sessions()? }
+                provide { CookieSessions(move key) } { serve_sessions(dev,production,origin,host)? }
                 return
             }
         }
@@ -775,8 +798,8 @@ priv fn rain_serve() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, s
     fail SessionConfigError.Invalid
 }
 
-priv fn serve_sessions() needs { Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
-    provide { LiveHub, RainStream } {
+priv fn serve_sessions(dev: bool, production: bool, origin: str, host: str) needs { std.sys.Stdio, Sessions, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+    provide { LiveHub, RainStream(origin,host,production) } {
         let router = http.compile_stream_app()?
         let listener = http.listen_on(http.LOOPBACK,3000)?
         defer std.sys.Net.close_quiet(move listener)
@@ -786,10 +809,15 @@ priv fn serve_sessions() needs { Sessions, sql.Db, std.sys.Net, std.sys.Poll, st
         let reactor = http.Reactor.open(http.Config { max_body: 65536 },raw,256)?
         defer reactor.close_sockets(transport)
         let cache = http.DateCache.new()
+        let last_tick = -1i64
         while !reactor.is_drained() {
             reactor.wait_capped(std.sys.Clock.now()/1000000,50)?
             reactor.dispatch_stream_service_sockets(transport,router,cache.now())?
             Live.pump()
+            if dev && job_clock() != last_tick {
+                last_tick = job_clock()
+                dev_jobs(last_tick) catch { err => std.sys.Stdio.eprintln(std.text.show(err)) }
+            }
         }
     }
 }
@@ -797,9 +825,9 @@ priv fn serve_sessions() needs { Sessions, sql.Db, std.sys.Net, std.sys.Poll, st
 
 // In-memory HTTP adapter. Reuse the live route table, cookie lookup and policy.
 // Host/origin checks and WebSocket framing are tested against the listening server.
-priv layer PolicyTest: http.App needs { Sessions, http.StreamApp, sql.Db, std.sys.Clock, std.sys.Random, Live } {
+priv layer PolicyTest: http.App needs { Sessions, sql.Db, std.sys.Clock, std.sys.Random, Live } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        http.StreamApp.routes(mut b)?
+        register_routes(mut b)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) { return res }
@@ -807,7 +835,7 @@ priv layer PolicyTest: http.App needs { Sessions, http.StreamApp, sql.Db, std.sy
     }
 }
 
-priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseSessions, LiveHub, RainStream, PolicyTest }
+priv layer WebTests = { std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, sql.sqlite.Memory, DatabaseSessions, LiveHub, PolicyTest }
 
 priv fn test_session(name: str) -> str needs { Sessions, sql.Db, std.sys.Random } fails { sql.Error } {
     let id = signup(name,nonce()?,"fixture")?

@@ -17,9 +17,10 @@ priv fn mentioned(body: str, name: str) -> bool {
 }
 
 priv fn deliver(post: Message, room: Room, members: Vec<Membership>) needs { sql.Db } fails { sql.Error } {
+    let readers = preload_memberships_user_id(members)?
     for m in members {
         if m.user_id == post.creator_id { continue }
-        let .Some(reader) = find_users(m.user_id)? else { fail sql.Error.Internal }
+        let .Some(reader) = readers.get_view(m.user_id) else { fail sql.Error.Internal }
         record_activity(reader.id,room.id,post.id,post.creator_id,mentioned(post.body,reader.name),default_alerts(room))?
     }
 }
@@ -186,16 +187,21 @@ priv struct Summary {
 }
 
 priv fn roster(room_id: i64) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM memberships WHERE room_id=$room_id ORDER BY user_id".query_as<Membership>()?
+    let query = MembershipQuery {}
+    query.eq_room_id(room_id)
+    query.order_user_id()
+    query.all()?
 }
 
 priv fn summary(user: Principal, room: Room) -> Summary needs { sql.Db } fails { sql.Error } {
     let name = if room.label.is_empty() { room.name.clone() } else { room.label.clone() }
     if room.visibility == "direct" {
         let names: Vec<str> = []
-        for m in roster(room.id)? {
+        let members = roster(room.id)?
+        let people = preload_memberships_user_id(members)?
+        for m in members {
             if m.user_id != user.id {
-                if find_users(m.user_id)? is .Some(other) { names.push(other.name.clone()) }
+                if people.get_view(m.user_id) is .Some(other) { names.push(other.name.clone()) }
             }
         }
         name = if names.is_empty() { user.name.clone() } else { std.text.join(names,", ") }
@@ -208,7 +214,7 @@ priv fn summary(user: Principal, room: Room) -> Summary needs { sql.Db } fails {
 
 priv fn directory(user: Principal) -> Vec<Summary> needs { sql.Db } fails { sql.Error } {
     let id = user.id
-    let list = sql"SELECT * FROM rooms WHERE id IN (SELECT room_id FROM memberships WHERE user_id=$id) ORDER BY id DESC".query_as<Room>()?
+    let list = sql"SELECT r.* FROM rooms r LEFT JOIN roomupdates u ON u.room_id=r.id WHERE r.id IN (SELECT room_id FROM memberships WHERE user_id=$id) ORDER BY CASE WHEN r.visibility='direct' THEN coalesce(u.message_id,0) ELSE 0 END DESC,r.id DESC".query_as<Room>()?
     let result: Vec<Summary> = []
     for room in list { result.push(summary(user,room)?) }
     result
@@ -266,7 +272,11 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
     let .Some(route) = typed_route(req) else { return forbidden() }
     if route == .Op_listNotifications { return inbox(user,req)? }
     if route == .Op_list_rooms { return http.Response.json(200,directory(user)?) }
-    if route == .Op_list_users { return http.Response.json(200,sql"SELECT * FROM users ORDER BY name".query_as<User>()?) }
+    if route == .Op_list_users {
+        let users = UserQuery {}
+        users.order_name()
+        return http.Response.json(200,users.all()?)
+    }
     if route is .Op_room_memberships(id) { return http.Response.json(200,roster(id)?) }
     if route is .Op_chat(id) { return chat_page(req,user,id,csrf_field(req,""))? }
     if route is .Op_room_messages(id) {
@@ -318,19 +328,17 @@ priv fn web_action(user: Principal, req: http.Request) -> http.Response needs { 
         } else { std.json.decode_bytes<NewMessage>(req.body_bytes()) ?? return invalid_input() }
         if !member(user.id,input.room_id)? { return forbidden() }
         let body = input.body.trim()
-        let fields = Validation {}
-        fields.length("body",body,1,16000)
+        let draft = DraftMessage { room_id: input.room_id, creator_id: user.id, body, sent_at: std.sys.Clock.wall().ns / 1000000 }
+        let fields = draft.validate()
         if !fields.errors.is_empty() { return fields.response() }
         let .Some(room) = find_rooms(input.room_id)? else { return forbidden() }
         let members = roster(room.id)?
-        let sent_at = std.sys.Clock.wall().ns / 1000000
         let post = sql.tx_write(|mut tx: sql.Tx| -> Message {
             provide { sql.InTx(tx.id()) } {
                 if !member(user.id,room.id)? { fail sql.Error.Usage }
-                let .Some(saved) = save_messages(.None,DraftMessage {
-                    room_id: room.id, creator_id: user.id, body: body.clone(), sent_at,
-                })? else { fail sql.Error.Internal }
+                let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
                 deliver(saved,room,members)?
+                queue_message(saved)?
                 saved
             }
         })?

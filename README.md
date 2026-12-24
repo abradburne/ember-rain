@@ -12,7 +12,7 @@ rain views --check
 rain test --json
 rain status
 rain migrate
-rain serve
+rain dev
 ```
 
 Back up any existing database before migrating. Use http://127.0.0.1:3000 in separate browser profiles. Register with disposable passwords of at least 12 characters. Enter sends and Shift+Enter inserts a newline.
@@ -23,7 +23,7 @@ Back up any existing database before migrating. Use http://127.0.0.1:3000 in sep
 - **Private rooms** are visible only to selected people. Choose + beside Rooms, select Private and pick members. The creator can edit the roster or change visibility. New members can read earlier messages. Opening a private room shares its entire history.
 - **Direct messages** use + beside Directs. Choose one or multiple people. The same participant set always opens the same thread. Choose nobody to write to yourself. Changing a direct's audience or promoting it to a shared room is forbidden.
 
-These are server-enforced access controls. Messages are stored in plain SQLite without end-to-end encryption. Registration is open. This prototype uses loopback HTTP and Blood's pre-alpha, unaudited cryptography. Keep it local and use test data.
+These are server-enforced access controls. Messages are stored in plain SQLite without end-to-end encryption. Registration is open. This prototype uses loopback HTTP and Blood's pre-alpha, unaudited cryptography. Use test data and restrict access.
 
 ## Agent workflow
 
@@ -58,3 +58,9 @@ Use `rain views` to regenerate typed routes, HTML and rain_client.ts from the pu
 After updating, run `rain migrate` for Rain's one-time flash table. GET /chat/{id} renders an authorized conversation with its latest 100 messages. The room list, links, registration, login, logout and message posting work without JavaScript. Creating or editing conversations, live updates and read acknowledgements use JavaScript.
 
 Rain's layout owns the persistent browser controller. Page visits preserve sockets and history while updating the selected conversation. The same message and byline components render the initial HTML and live feed fragments. GET /rooms/{id}/messages and GET /notifications still return JSON by default. Send HX-Request true to request HTML. The TypeScript client exposes api.chat(id) for page data. Native form posts use a hidden _csrf token and a 303 redirect. Server-side flash messages expire after five minutes and are consumed by the next page load or visit.
+
+## Jobs and deployment
+
+`rain dev` migrates and runs the web server, scheduler and jobs together. For manual control use `rain serve` after migration, then `rain jobs run chat`. Each message commits unread state and a chat job with the message ID in one transaction. The worker advances conversation activity monotonically. Directs reorder on the next directory fetch after processing. During worker downtime the order can lag while messages and unread counts remain available. Hourly maintenance removes expired session, revocation and flash rows and completed or cancelled jobs older than seven days.
+
+Follow [Rain operations](https://github.com/abradburne/rain/blob/main/OPERATIONS.md) for backups, the local HTTPS proxy and environment. Build with `rain build`. Run `./rain-app migrate` once to initialize existing conversations, then supervise `./rain-app serve` and `./rain-app jobs worker` separately on the same host. Check `./rain-app jobs health chat` and `./rain-app jobs health maintenance`. Keep registration behind an access gate.

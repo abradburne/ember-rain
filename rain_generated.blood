@@ -1,4 +1,4 @@
-// rain 0.2.0 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]}]
+// rain 0.2.0 [{"op":"create","name":"User","fields":["name:string"]},{"op":"unique","name":"User","fields":["name"]},{"op":"create","name":"Room","fields":["name:string","creator_id:User"]},{"op":"unique","name":"Room","fields":["name"]},{"op":"create","name":"Membership","fields":["room_id:Room","user_id:User"]},{"op":"unique","name":"Membership","fields":["room_id","user_id"]},{"op":"create","name":"Message","fields":["room_id:Room","creator_id:User","body:string"]},{"op":"add","name":"Message","fields":["sent_at:integer"]},{"op":"add","name":"Room","fields":["visibility:string","label:string"]},{"op":"create","name":"Direct","fields":["room_id:Room","participant_key:string"]},{"op":"unique","name":"Direct","fields":["participant_key"]},{"op":"unique","name":"Direct","fields":["room_id"]},{"op":"create","name":"RoomUpdate","fields":["room_id:Room","message_id:Message"]},{"op":"unique","name":"RoomUpdate","fields":["room_id"]}]
 namespace app
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -15,6 +15,8 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 10, name: "create_directs", up: "CREATE TABLE [directs] (id INTEGER PRIMARY KEY AUTOINCREMENT, [room_id] INTEGER NOT NULL REFERENCES [rooms](id) ON DELETE RESTRICT, [participant_key] TEXT NOT NULL); CREATE INDEX [rain_10_room_id] ON [directs] ([room_id])" },
         sql.Migration { version: 11, name: "unique_directs", up: "CREATE UNIQUE INDEX [rain_unique_11] ON [directs] ([participant_key])" },
         sql.Migration { version: 12, name: "unique_directs", up: "CREATE UNIQUE INDEX [rain_unique_12] ON [directs] ([room_id])" },
+        sql.Migration { version: 13, name: "create_roomupdates", up: "CREATE TABLE [roomupdates] (id INTEGER PRIMARY KEY AUTOINCREMENT, [room_id] INTEGER NOT NULL REFERENCES [rooms](id) ON DELETE RESTRICT, [message_id] INTEGER NOT NULL REFERENCES [messages](id) ON DELETE RESTRICT); CREATE INDEX [rain_13_room_id] ON [roomupdates] ([room_id]); CREATE INDEX [rain_13_message_id] ON [roomupdates] ([message_id])" },
+        sql.Migration { version: 14, name: "unique_roomupdates", up: "CREATE UNIQUE INDEX [rain_unique_14] ON [roomupdates] ([room_id])" },
     ]
 }
 
@@ -40,6 +42,7 @@ priv fn applied_count() -> u64 needs { sql.Db } fails { sql.Error } {
 priv fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = applied_count()?
     let _ = sql.migrate(migrations())?
+    job_schema()?
 }
 
 priv fn endpoints() -> Vec<http.Endpoint> {
@@ -54,12 +57,16 @@ priv fn endpoints() -> Vec<http.Endpoint> {
         http.get_route("/messages/{id}"), http.put_route("/messages/{id}"), http.delete_route("/messages/{id}"),
         http.get_route("/directs"), http.post_route("/directs"),
         http.get_route("/directs/{id}"), http.put_route("/directs/{id}"), http.delete_route("/directs/{id}"),
+        http.get_route("/roomupdates"), http.post_route("/roomupdates"),
+        http.get_route("/roomupdates/{id}"), http.put_route("/roomupdates/{id}"), http.delete_route("/roomupdates/{id}"),
         http.get_route("/users/{id}/rooms"), http.get_route("/rooms/{id}/relationships/creator_id"),
         http.get_route("/rooms/{id}/memberships"), http.get_route("/memberships/{id}/relationships/room_id"),
         http.get_route("/users/{id}/memberships"), http.get_route("/memberships/{id}/relationships/user_id"),
         http.get_route("/rooms/{id}/messages"), http.get_route("/messages/{id}/relationships/room_id"),
         http.get_route("/users/{id}/messages"), http.get_route("/messages/{id}/relationships/creator_id"),
         http.get_route("/rooms/{id}/directs"), http.get_route("/directs/{id}/relationships/room_id"),
+        http.get_route("/rooms/{id}/roomupdates"), http.get_route("/roomupdates/{id}/relationships/room_id"),
+        http.get_route("/messages/{id}/roomupdates"), http.get_route("/roomupdates/{id}/relationships/message_id"),
     ]
 }
 
@@ -70,24 +77,796 @@ priv fn dispatch(req: http.Request) -> http.Response needs { sql.Db } fails { sq
     if route >= 12 && route < 17 { return handle_memberships(req, route - 12)? }
     if route >= 17 && route < 22 { return handle_messages(req, route - 17)? }
     if route >= 22 && route < 27 { return handle_directs(req, route - 22)? }
-    if route == 27 { return handle_rooms_by_creator_id(req)? }
-    if route == 28 { return handle_parent_rooms_creator_id(req)? }
-    if route == 29 { return handle_memberships_by_room_id(req)? }
-    if route == 30 { return handle_parent_memberships_room_id(req)? }
-    if route == 31 { return handle_memberships_by_user_id(req)? }
-    if route == 32 { return handle_parent_memberships_user_id(req)? }
-    if route == 33 { return handle_messages_by_room_id(req)? }
-    if route == 34 { return handle_parent_messages_room_id(req)? }
-    if route == 35 { return handle_messages_by_creator_id(req)? }
-    if route == 36 { return handle_parent_messages_creator_id(req)? }
-    if route == 37 { return handle_directs_by_room_id(req)? }
-    if route == 38 { return handle_parent_directs_room_id(req)? }
+    if route >= 27 && route < 32 { return handle_roomupdates(req, route - 27)? }
+    if route == 32 { return handle_rooms_by_creator_id(req)? }
+    if route == 33 { return handle_parent_rooms_creator_id(req)? }
+    if route == 34 { return handle_memberships_by_room_id(req)? }
+    if route == 35 { return handle_parent_memberships_room_id(req)? }
+    if route == 36 { return handle_memberships_by_user_id(req)? }
+    if route == 37 { return handle_parent_memberships_user_id(req)? }
+    if route == 38 { return handle_messages_by_room_id(req)? }
+    if route == 39 { return handle_parent_messages_room_id(req)? }
+    if route == 40 { return handle_messages_by_creator_id(req)? }
+    if route == 41 { return handle_parent_messages_creator_id(req)? }
+    if route == 42 { return handle_directs_by_room_id(req)? }
+    if route == 43 { return handle_parent_directs_room_id(req)? }
+    if route == 44 { return handle_roomupdates_by_room_id(req)? }
+    if route == 45 { return handle_parent_roomupdates_room_id(req)? }
+    if route == 46 { return handle_roomupdates_by_message_id(req)? }
+    if route == 47 { return handle_parent_roomupdates_message_id(req)? }
     missing()
 }
 
-priv fn index_page() -> str { r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p><article><a href="/users">/users ↗</a><code>name:string</code></article><article><a href="/rooms">/rooms ↗</a><code>name:string, creator_id:User, visibility:string, label:string</code></article><article><a href="/memberships">/memberships ↗</a><code>room_id:Room, user_id:User</code></article><article><a href="/messages">/messages ↗</a><code>room_id:Room, creator_id:User, body:string, sent_at:integer</code></article><article><a href="/directs">/directs ↗</a><code>room_id:Room, participant_key:string</code></article></html>"## }
-priv fn contract() -> str { r##"{"openapi":"3.1.0","info":{"title":"Rain","version":"0.2.0"},"paths":{"/users":{"get":{"operationId":"listUser","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}}}}},"post":{"operationId":"createUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/users/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getUser","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteUser","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms":{"get":{"operationId":"listRoom","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}}}}},"post":{"operationId":"createRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/rooms/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getRoom","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteRoom","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/memberships":{"get":{"operationId":"listMembership","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}}}}},"post":{"operationId":"createMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/memberships/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMembership","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMembership","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/messages":{"get":{"operationId":"listMessage","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}}}}},"post":{"operationId":"createMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/messages/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMessage","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMessage","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/directs":{"get":{"operationId":"listDirect","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}}}}},"post":{"operationId":"createDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/directs/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getDirect","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteDirect","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms/{id}/relationships/creator_id":{"get":{"operationId":"parent_rooms_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/rooms":{"get":{"operationId":"rooms_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/room_id":{"get":{"operationId":"parent_memberships_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/memberships":{"get":{"operationId":"memberships_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/user_id":{"get":{"operationId":"parent_memberships_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/memberships":{"get":{"operationId":"memberships_by_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/room_id":{"get":{"operationId":"parent_messages_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/messages":{"get":{"operationId":"messages_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/creator_id":{"get":{"operationId":"parent_messages_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/messages":{"get":{"operationId":"messages_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/directs/{id}/relationships/room_id":{"get":{"operationId":"parent_directs_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/directs":{"get":{"operationId":"directs_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1directs/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}}}"## }
+priv fn index_page() -> str { r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rain / Resources</title><style>body{margin:10vh auto;padding:0 6vw;max-width:780px;background:#0b1220;color:#ebf4ff;font:17px system-ui}header,article{display:flex;align-items:center;justify-content:space-between;gap:1em;flex-wrap:wrap;border-bottom:1px solid #293547;padding:24px 0}b{font-size:25px}i,a{color:#72dbfb}a{text-underline-offset:5px}h1{font-size:clamp(46px,8vw,78px);letter-spacing:-.06em;margin:1em 0 .2em}code,p{color:#abbdd4;line-height:1.7;overflow-wrap:anywhere}code{font-size:14px}</style><header><b><i>///</i> Rain</b><a href="/openapi.json">OpenAPI ↗</a></header><h1>Resources</h1><p>Local development · SQLite</p><article><a href="/users">/users ↗</a><code>name:string</code></article><article><a href="/rooms">/rooms ↗</a><code>name:string, creator_id:User, visibility:string, label:string</code></article><article><a href="/memberships">/memberships ↗</a><code>room_id:Room, user_id:User</code></article><article><a href="/messages">/messages ↗</a><code>room_id:Room, creator_id:User, body:string, sent_at:integer</code></article><article><a href="/directs">/directs ↗</a><code>room_id:Room, participant_key:string</code></article><article><a href="/roomupdates">/roomupdates ↗</a><code>room_id:Room, message_id:Message</code></article></html>"## }
+priv fn contract() -> str { r##"{"openapi":"3.1.0","info":{"title":"Rain","version":"0.2.0"},"paths":{"/users":{"get":{"operationId":"listUser","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}}}}},"post":{"operationId":"createUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/users/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getUser","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceUser","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}},"example":{"name":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteUser","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms":{"get":{"operationId":"listRoom","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}}}}},"post":{"operationId":"createRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/rooms/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getRoom","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceRoom","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["name","creator_id","visibility","label"],"properties":{"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}},"example":{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","name","creator_id","visibility","label"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"visibility":{"type":"string"},"label":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteRoom","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/memberships":{"get":{"operationId":"listMembership","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}}}}},"post":{"operationId":"createMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/memberships/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMembership","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMembership","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","user_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}},"example":{"room_id":1,"user_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","user_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"user_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMembership","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/messages":{"get":{"operationId":"listMessage","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}}}}},"post":{"operationId":"createMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/messages/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getMessage","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceMessage","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","creator_id","body","sent_at"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}},"example":{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","creator_id","body","sent_at"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"creator_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"User"},"body":{"type":"string"},"sent_at":{"type":"integer"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteMessage","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/directs":{"get":{"operationId":"listDirect","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}}}}},"post":{"operationId":"createDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/directs/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getDirect","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceDirect","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","participant_key"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}},"example":{"room_id":1,"participant_key":"Rain"}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","participant_key"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"participant_key":{"type":"string"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteDirect","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/roomupdates":{"get":{"operationId":"listRoomUpdate","responses":{"200":{"description":"First 100 by id","content":{"application/json":{"schema":{"type":"array","items":{"type":"object","required":["id","room_id","message_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}}}}}}}},"post":{"operationId":"createRoomUpdate","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","message_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}},"example":{"room_id":1,"message_id":1}}}},"responses":{"201":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","message_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}}}}},"409":{"description":"Constraint conflict"},"400":{"description":"Invalid input"}}}},"/roomupdates/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":1}}],"get":{"operationId":"getRoomUpdate","responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","message_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}}}}},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"put":{"operationId":"replaceRoomUpdate","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["room_id","message_id"],"properties":{"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}},"example":{"room_id":1,"message_id":1}}}},"responses":{"200":{"description":"Record","content":{"application/json":{"schema":{"type":"object","required":["id","room_id","message_id"],"properties":{"id":{"type":"integer"},"room_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Room"},"message_id":{"type":"integer","minimum":1,"x-rain-belongs-to":"Message"}}}}}},"400":{"description":"Invalid input"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}},"delete":{"operationId":"deleteRoomUpdate","responses":{"204":{"description":"Deleted"},"409":{"description":"Constraint conflict"},"404":{"description":"Missing"}}}},"/rooms/{id}/relationships/creator_id":{"get":{"operationId":"parent_rooms_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/rooms":{"get":{"operationId":"rooms_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/room_id":{"get":{"operationId":"parent_memberships_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/memberships":{"get":{"operationId":"memberships_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/memberships/{id}/relationships/user_id":{"get":{"operationId":"parent_memberships_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/memberships":{"get":{"operationId":"memberships_by_user_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1memberships/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/room_id":{"get":{"operationId":"parent_messages_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/messages":{"get":{"operationId":"messages_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/messages/{id}/relationships/creator_id":{"get":{"operationId":"parent_messages_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1users/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/users/{id}/messages":{"get":{"operationId":"messages_by_creator_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/directs/{id}/relationships/room_id":{"get":{"operationId":"parent_directs_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/directs":{"get":{"operationId":"directs_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1directs/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/roomupdates/{id}/relationships/room_id":{"get":{"operationId":"parent_roomupdates_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1rooms/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/rooms/{id}/roomupdates":{"get":{"operationId":"roomupdates_by_room_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1roomupdates/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}},"/roomupdates/{id}/relationships/message_id":{"get":{"operationId":"parent_roomupdates_message_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Related parent","content":{"application/json":{"schema":{"$ref":"#/paths/~1messages/get/responses/200/content/application~1json/schema/items"}}}},"404":{"description":"Record missing"}}}},"/messages/{id}/roomupdates":{"get":{"operationId":"roomupdates_by_message_id","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"integer","minimum":1}}],"responses":{"200":{"description":"Newest 100 related rows","content":{"application/json":{"schema":{"$ref":"#/paths/~1roomupdates/get/responses/200/content/application~1json/schema"}}}},"404":{"description":"Parent missing"}}}}}}"## }
 
+
+priv fn filters(terms: Vec<sql.Query>) -> sql.Query {
+    let q = sql.begin(terms.len(),32)
+    for i in 0..terms.len() {
+        q.lit(if i == 0 { " WHERE " } else { " AND " })
+        q.push_query(terms[i])
+    }
+    q.finish()
+}
+
+@derive(std.Json)
+pub struct FieldError { pub field: str, pub code: str }
+
+@derive(std.Json)
+pub struct Validation { pub errors: Vec<FieldError> = [] }
+
+pub fn Validation.require(mut v: Validation, field: str, valid: bool, code: str) {
+    if !valid { v.errors.push(FieldError { field: field.clone(), code: code.clone() }) }
+}
+
+pub fn Validation.length(mut v: Validation, field: str, value: str, min: u64, max: u64) {
+    if value.len() < min { v.require(field,false,"too_short") }
+    if value.len() > max { v.require(field,false,"too_long") }
+}
+
+@derive(std.Json)
+priv struct InvalidFields { code: str, message: str, errors: Vec<FieldError> }
+
+pub fn Validation.response(v: Validation) -> http.Response {
+    http.Response.json(422,InvalidFields { code: "validation", message: "Check the request fields", errors: v.errors.clone() })
+}
+
+
+
+pub enum Change {
+    Empty,
+    ForUser(DraftUser),
+    ForRoom(DraftRoom),
+    ForMembership(DraftMembership),
+    ForMessage(DraftMessage),
+    ForDirect(DraftDirect),
+    ForRoomUpdate(DraftRoomUpdate),
+}
+pub fn UserQuery.order_name(mut q: UserQuery, descending: bool = false) { q.order = "name"; q.descending = descending }
+pub fn UserQuery.eq_name(mut q: UserQuery, value: str) { q.terms.push(sql"[name] = $value") }
+pub fn UserQuery.order_id(mut q: UserQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn UserQuery.eq_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn UserQuery.gt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn UserQuery.lt_id(mut q: UserQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct UserQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn UserQuery.page(mut q: UserQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn UserQuery.count(q: UserQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [users] $clauses".scalar<i64>()?
+}
+
+pub fn UserQuery.all(q: UserQuery) -> Vec<User> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [users] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<User>()?
+}
+
+pub fn UserQuery.first(q: UserQuery) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_users(drafts: Vec<DraftUser>) -> Vec<User> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<User> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<User> = []
+            for draft in drafts {
+                let .Some(saved) = save_users(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftUser.validate(input: DraftUser) -> Validation {
+    let errors = Validation {}
+    validate_model(Change.ForUser(input.clone()),mut errors)
+    errors
+}
+pub fn RoomQuery.order_name(mut q: RoomQuery, descending: bool = false) { q.order = "name"; q.descending = descending }
+pub fn RoomQuery.eq_name(mut q: RoomQuery, value: str) { q.terms.push(sql"[name] = $value") }
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_rooms_creator_id(rows: Vec<Room>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,User> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#creator_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_rooms_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Room>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Room>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [rooms] WHERE [creator_id] IN $ids ORDER BY id".query_as<Room>()?
+            for row in rows {
+                let key = row.r#creator_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row.clone())
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn RoomQuery.order_creator_id(mut q: RoomQuery, descending: bool = false) { q.order = "creator_id"; q.descending = descending }
+pub fn RoomQuery.eq_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] = $value") }
+pub fn RoomQuery.gt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] > $value") }
+pub fn RoomQuery.lt_creator_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[creator_id] < $value") }
+pub fn RoomQuery.order_visibility(mut q: RoomQuery, descending: bool = false) { q.order = "visibility"; q.descending = descending }
+pub fn RoomQuery.eq_visibility(mut q: RoomQuery, value: str) { q.terms.push(sql"[visibility] = $value") }
+pub fn RoomQuery.order_label(mut q: RoomQuery, descending: bool = false) { q.order = "label"; q.descending = descending }
+pub fn RoomQuery.eq_label(mut q: RoomQuery, value: str) { q.terms.push(sql"[label] = $value") }
+pub fn RoomQuery.order_id(mut q: RoomQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn RoomQuery.eq_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn RoomQuery.gt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn RoomQuery.lt_id(mut q: RoomQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct RoomQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn RoomQuery.page(mut q: RoomQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn RoomQuery.count(q: RoomQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [rooms] $clauses".scalar<i64>()?
+}
+
+pub fn RoomQuery.all(q: RoomQuery) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [rooms] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Room>()?
+}
+
+pub fn RoomQuery.first(q: RoomQuery) -> Option<Room> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_rooms(drafts: Vec<DraftRoom>) -> Vec<Room> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Room> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<Room> = []
+            for draft in drafts {
+                let .Some(saved) = save_rooms(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftRoom.validate(input: DraftRoom) -> Validation {
+    let errors = Validation {}
+    errors.require("creator_id",input.r#creator_id > 0,"positive")
+    validate_model(Change.ForRoom(input.clone()),mut errors)
+    errors
+}
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_memberships_room_id(rows: Vec<Membership>) -> Map<i64,Room> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,Room> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#room_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_memberships_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Membership>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Membership>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [memberships] WHERE [room_id] IN $ids ORDER BY id".query_as<Membership>()?
+            for row in rows {
+                let key = row.r#room_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row)
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn MembershipQuery.order_room_id(mut q: MembershipQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
+pub fn MembershipQuery.eq_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
+pub fn MembershipQuery.gt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
+pub fn MembershipQuery.lt_room_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_memberships_user_id(rows: Vec<Membership>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,User> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#user_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_memberships_by_user_id(parents: Vec<User>) -> Map<i64,Vec<Membership>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Membership>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [memberships] WHERE [user_id] IN $ids ORDER BY id".query_as<Membership>()?
+            for row in rows {
+                let key = row.r#user_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row)
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn MembershipQuery.order_user_id(mut q: MembershipQuery, descending: bool = false) { q.order = "user_id"; q.descending = descending }
+pub fn MembershipQuery.eq_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] = $value") }
+pub fn MembershipQuery.gt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] > $value") }
+pub fn MembershipQuery.lt_user_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[user_id] < $value") }
+pub fn MembershipQuery.order_id(mut q: MembershipQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn MembershipQuery.eq_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn MembershipQuery.gt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn MembershipQuery.lt_id(mut q: MembershipQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct MembershipQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn MembershipQuery.page(mut q: MembershipQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn MembershipQuery.count(q: MembershipQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [memberships] $clauses".scalar<i64>()?
+}
+
+pub fn MembershipQuery.all(q: MembershipQuery) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [memberships] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Membership>()?
+}
+
+pub fn MembershipQuery.first(q: MembershipQuery) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_memberships(drafts: Vec<DraftMembership>) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Membership> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<Membership> = []
+            for draft in drafts {
+                let .Some(saved) = save_memberships(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftMembership.validate(input: DraftMembership) -> Validation {
+    let errors = Validation {}
+    errors.require("room_id",input.r#room_id > 0,"positive")
+    errors.require("user_id",input.r#user_id > 0,"positive")
+    validate_model(Change.ForMembership(input),mut errors)
+    errors
+}
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_messages_room_id(rows: Vec<Message>) -> Map<i64,Room> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,Room> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#room_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_messages_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Message>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Message>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [messages] WHERE [room_id] IN $ids ORDER BY id".query_as<Message>()?
+            for row in rows {
+                let key = row.r#room_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row.clone())
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn MessageQuery.order_room_id(mut q: MessageQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
+pub fn MessageQuery.eq_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
+pub fn MessageQuery.gt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
+pub fn MessageQuery.lt_room_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_messages_creator_id(rows: Vec<Message>) -> Map<i64,User> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,User> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#creator_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [users] WHERE id IN $ids".query_as<User>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_messages_by_creator_id(parents: Vec<User>) -> Map<i64,Vec<Message>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Message>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [messages] WHERE [creator_id] IN $ids ORDER BY id".query_as<Message>()?
+            for row in rows {
+                let key = row.r#creator_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row.clone())
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn MessageQuery.order_creator_id(mut q: MessageQuery, descending: bool = false) { q.order = "creator_id"; q.descending = descending }
+pub fn MessageQuery.eq_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] = $value") }
+pub fn MessageQuery.gt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] > $value") }
+pub fn MessageQuery.lt_creator_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[creator_id] < $value") }
+pub fn MessageQuery.order_body(mut q: MessageQuery, descending: bool = false) { q.order = "body"; q.descending = descending }
+pub fn MessageQuery.eq_body(mut q: MessageQuery, value: str) { q.terms.push(sql"[body] = $value") }
+pub fn MessageQuery.order_sent_at(mut q: MessageQuery, descending: bool = false) { q.order = "sent_at"; q.descending = descending }
+pub fn MessageQuery.eq_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] = $value") }
+pub fn MessageQuery.gt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] > $value") }
+pub fn MessageQuery.lt_sent_at(mut q: MessageQuery, value: i64) { q.terms.push(sql"[sent_at] < $value") }
+pub fn MessageQuery.order_id(mut q: MessageQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn MessageQuery.eq_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn MessageQuery.gt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn MessageQuery.lt_id(mut q: MessageQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct MessageQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn MessageQuery.page(mut q: MessageQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn MessageQuery.count(q: MessageQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [messages] $clauses".scalar<i64>()?
+}
+
+pub fn MessageQuery.all(q: MessageQuery) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [messages] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Message>()?
+}
+
+pub fn MessageQuery.first(q: MessageQuery) -> Option<Message> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_messages(drafts: Vec<DraftMessage>) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Message> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<Message> = []
+            for draft in drafts {
+                let .Some(saved) = save_messages(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftMessage.validate(input: DraftMessage) -> Validation {
+    let errors = Validation {}
+    errors.require("room_id",input.r#room_id > 0,"positive")
+    errors.require("creator_id",input.r#creator_id > 0,"positive")
+    validate_model(Change.ForMessage(input.clone()),mut errors)
+    errors
+}
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_directs_room_id(rows: Vec<Direct>) -> Map<i64,Room> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,Room> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#room_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_directs_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<Direct>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<Direct>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [directs] WHERE [room_id] IN $ids ORDER BY id".query_as<Direct>()?
+            for row in rows {
+                let key = row.r#room_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row.clone())
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn DirectQuery.order_room_id(mut q: DirectQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
+pub fn DirectQuery.eq_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
+pub fn DirectQuery.gt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
+pub fn DirectQuery.lt_room_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+pub fn DirectQuery.order_participant_key(mut q: DirectQuery, descending: bool = false) { q.order = "participant_key"; q.descending = descending }
+pub fn DirectQuery.eq_participant_key(mut q: DirectQuery, value: str) { q.terms.push(sql"[participant_key] = $value") }
+pub fn DirectQuery.order_id(mut q: DirectQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn DirectQuery.eq_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn DirectQuery.gt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn DirectQuery.lt_id(mut q: DirectQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct DirectQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn DirectQuery.page(mut q: DirectQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn DirectQuery.count(q: DirectQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [directs] $clauses".scalar<i64>()?
+}
+
+pub fn DirectQuery.all(q: DirectQuery) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [directs] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<Direct>()?
+}
+
+pub fn DirectQuery.first(q: DirectQuery) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_directs(drafts: Vec<DraftDirect>) -> Vec<Direct> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Direct> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<Direct> = []
+            for draft in drafts {
+                let .Some(saved) = save_directs(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftDirect.validate(input: DraftDirect) -> Validation {
+    let errors = Validation {}
+    errors.require("room_id",input.r#room_id > 0,"positive")
+    validate_model(Change.ForDirect(input.clone()),mut errors)
+    errors
+}
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_roomupdates_room_id(rows: Vec<RoomUpdate>) -> Map<i64,Room> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,Room> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#room_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [rooms] WHERE id IN $ids".query_as<Room>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_roomupdates_by_room_id(parents: Vec<Room>) -> Map<i64,Vec<RoomUpdate>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<RoomUpdate>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [roomupdates] WHERE [room_id] IN $ids ORDER BY id".query_as<RoomUpdate>()?
+            for row in rows {
+                let key = row.r#room_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row)
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn RoomUpdateQuery.order_room_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "room_id"; q.descending = descending }
+pub fn RoomUpdateQuery.eq_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] = $value") }
+pub fn RoomUpdateQuery.gt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] > $value") }
+pub fn RoomUpdateQuery.lt_room_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[room_id] < $value") }
+
+// One bound IN query per batch. The caller retains row ordering and duplicate keys.
+pub fn preload_roomupdates_message_id(rows: Vec<RoomUpdate>) -> Map<i64,Message> needs { sql.Db } fails { sql.Error } {
+    let loaded: Map<i64,Message> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..rows.len() {
+        let id = rows[i].r#message_id
+        if !loaded.contains(id) { keys.push(id) }
+        if keys.len() == 400 || i+1 == rows.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let parents = sql"SELECT * FROM [messages] WHERE id IN $ids".query_as<Message>()?
+            for row in parents { loaded.insert(row.id,row.clone()) }
+            keys.clear()
+        }
+    }
+    loaded
+}
+
+pub fn preload_roomupdates_by_message_id(parents: Vec<Message>) -> Map<i64,Vec<RoomUpdate>> needs { sql.Db } fails { sql.Error } {
+    let groups: Map<i64,Vec<RoomUpdate>> = Map.new()
+    let keys: Vec<i64> = []
+    for i in 0..parents.len() {
+        let id = parents[i].id
+        if !groups.contains(id) { groups.insert(id,[]); keys.push(id) }
+        if keys.len() == 400 || i+1 == parents.len() {
+            if keys.is_empty() { continue }
+            let ids = sql.list(keys.view_of())
+            let rows = sql"SELECT * FROM [roomupdates] WHERE [message_id] IN $ids ORDER BY id".query_as<RoomUpdate>()?
+            for row in rows {
+                let key = row.r#message_id
+                let bucket = groups.remove(key) ?? []
+                bucket.push(row)
+                groups.insert(key,move bucket)
+            }
+            keys.clear()
+        }
+    }
+    groups
+}
+pub fn RoomUpdateQuery.order_message_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "message_id"; q.descending = descending }
+pub fn RoomUpdateQuery.eq_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] = $value") }
+pub fn RoomUpdateQuery.gt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] > $value") }
+pub fn RoomUpdateQuery.lt_message_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[message_id] < $value") }
+pub fn RoomUpdateQuery.order_id(mut q: RoomUpdateQuery, descending: bool = false) { q.order = "id"; q.descending = descending }
+pub fn RoomUpdateQuery.eq_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] = $value") }
+pub fn RoomUpdateQuery.gt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] > $value") }
+pub fn RoomUpdateQuery.lt_id(mut q: RoomUpdateQuery, value: i64) { q.terms.push(sql"[id] < $value") }
+
+pub struct RoomUpdateQuery {
+    priv terms: Vec<sql.Query> = [],
+    priv order: str = "id",
+    priv descending: bool = false,
+    priv maximum: i64 = -1,
+    priv skip: i64 = 0,
+}
+
+pub fn RoomUpdateQuery.page(mut q: RoomUpdateQuery, size: i64, offset: i64 = 0) fails { sql.Error } {
+    if size < 1 || size > 1000 || offset < 0 { fail sql.Error.Usage }
+    q.maximum = size
+    q.skip = offset
+}
+
+pub fn RoomUpdateQuery.count(q: RoomUpdateQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    sql"SELECT count(*) FROM [roomupdates] $clauses".scalar<i64>()?
+}
+
+pub fn RoomUpdateQuery.all(q: RoomUpdateQuery) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    let clauses = filters(q.terms)
+    let field = sql.ident(q.order)
+    let direction = if q.descending { sql.frag("DESC") } else { sql.frag("ASC") }
+    let size = q.maximum
+    let offset = q.skip
+    sql"SELECT * FROM [roomupdates] $clauses ORDER BY $field $direction, id LIMIT $size OFFSET $offset".query_as<RoomUpdate>()?
+}
+
+pub fn RoomUpdateQuery.first(q: RoomUpdateQuery) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    let one = q.clone()
+    one.page(1,q.skip)?
+    one.all()?.get_cloned(0)
+}
+
+// Standalone atomic inserts. A validation or database error rolls back the entire batch.
+pub fn insert_all_roomupdates(drafts: Vec<DraftRoomUpdate>) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<RoomUpdate> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<RoomUpdate> = []
+            for draft in drafts {
+                let .Some(saved) = save_roomupdates(.None,draft)? else { fail sql.Error.Internal }
+                rows.push(move saved)
+            }
+            rows
+        }
+    })?
+}
+
+pub fn DraftRoomUpdate.validate(input: DraftRoomUpdate) -> Validation {
+    let errors = Validation {}
+    errors.require("room_id",input.r#room_id > 0,"positive")
+    errors.require("message_id",input.r#message_id > 0,"positive")
+    validate_model(Change.ForRoomUpdate(input),mut errors)
+    errors
+}
 @derive(std.Json, sql.Row)
 pub struct User {
     pub id: i64,
@@ -109,6 +888,7 @@ pub fn find_users(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } 
 }
 
 pub fn save_users(id: Option<i64>, input: DraftUser) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_name = input.r#name.clone()
     if id is .Some(key) {
         return sql"UPDATE [users] SET [name] = $v_name WHERE id = $key RETURNING *".returning_opt<User>()?
@@ -140,6 +920,8 @@ priv fn handle_users(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<DraftUser>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected name:string")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_users(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -190,6 +972,7 @@ pub fn find_rooms(id: i64) -> Option<Room> needs { sql.Db } fails { sql.Error } 
 }
 
 pub fn save_rooms(id: Option<i64>, input: DraftRoom) -> Option<Room> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_name = input.r#name.clone()
     let v_creator_id = input.r#creator_id
     let v_visibility = input.r#visibility.clone()
@@ -224,6 +1007,8 @@ priv fn handle_rooms(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<DraftRoom>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected name:string, creator_id:User, visibility:string, label:string")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_rooms(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -271,6 +1056,7 @@ pub fn find_memberships(id: i64) -> Option<Membership> needs { sql.Db } fails { 
 }
 
 pub fn save_memberships(id: Option<i64>, input: DraftMembership) -> Option<Membership> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_room_id = input.r#room_id
     let v_user_id = input.r#user_id
     if id is .Some(key) {
@@ -303,6 +1089,8 @@ priv fn handle_memberships(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<DraftMembership>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected room_id:Room, user_id:User")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_memberships(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -355,6 +1143,7 @@ pub fn find_messages(id: i64) -> Option<Message> needs { sql.Db } fails { sql.Er
 }
 
 pub fn save_messages(id: Option<i64>, input: DraftMessage) -> Option<Message> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_room_id = input.r#room_id
     let v_creator_id = input.r#creator_id
     let v_body = input.r#body.clone()
@@ -389,6 +1178,8 @@ priv fn handle_messages(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<DraftMessage>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected room_id:Room, creator_id:User, body:string, sent_at:integer")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_messages(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -438,6 +1229,7 @@ pub fn find_directs(id: i64) -> Option<Direct> needs { sql.Db } fails { sql.Erro
 }
 
 pub fn save_directs(id: Option<i64>, input: DraftDirect) -> Option<Direct> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
     let v_room_id = input.r#room_id
     let v_participant_key = input.r#participant_key.clone()
     if id is .Some(key) {
@@ -470,6 +1262,8 @@ priv fn handle_directs(req: http.Request, action: u32) -> http.Response
     }
     let input = std.json.decode_bytes<DraftDirect>(req.body_bytes())
         ?? return http.Response.error_json(400, "invalid_body", "Expected room_id:Room, participant_key:string")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
     let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
     let .Some(saved) = save_directs(key, input)? else { return missing() }
     http.Response.json(if action == 1 { 201 } else { 200 }, saved)
@@ -493,6 +1287,92 @@ test "Direct resource lifecycle" {
             assert request(router, "PUT", "/directs/1", body).contains(" 200 ")
             assert request(router, "DELETE", "/directs/1", "").contains(" 204 ")
             assert request(router, "GET", "/directs/1", "").contains(" 404 ")
+        }
+    }
+}
+
+@derive(Copy, std.Json, sql.Row)
+pub struct RoomUpdate {
+    pub id: i64,
+    pub r#room_id: i64,
+    pub r#message_id: i64,
+}
+
+@derive(Copy, std.Json)
+pub struct DraftRoomUpdate {
+    pub r#room_id: i64,
+    pub r#message_id: i64,
+}
+
+// Domain operations have no HTTP dependency.
+pub fn list_roomupdates() -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [roomupdates] ORDER BY id LIMIT 100".query_as<RoomUpdate>()?
+}
+
+pub fn find_roomupdates(id: i64) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [roomupdates] WHERE id = $id".query_opt<RoomUpdate>()?
+}
+
+pub fn save_roomupdates(id: Option<i64>, input: DraftRoomUpdate) -> Option<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    if !input.validate().errors.is_empty() { fail sql.Error.Constraint }
+    let v_room_id = input.r#room_id
+    let v_message_id = input.r#message_id
+    if id is .Some(key) {
+        return sql"UPDATE [roomupdates] SET [room_id] = $v_room_id, [message_id] = $v_message_id WHERE id = $key RETURNING *".returning_opt<RoomUpdate>()?
+    }
+    .Some(sql"INSERT INTO [roomupdates]([room_id], [message_id]) VALUES($v_room_id, $v_message_id) RETURNING *".returning_one<RoomUpdate>()?)
+}
+
+pub fn delete_roomupdates(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM [roomupdates] WHERE id = $id".exec()? > 0
+}
+
+priv fn handle_roomupdates(req: http.Request, action: u32) -> http.Response
+    needs { sql.Db } fails { sql.Error }
+{
+    if action == 0 { return http.Response.json(200, list_roomupdates()?) }
+    let id: i64 = 0
+    if action >= 2 {
+        let .Some(raw) = req.param(0) else { return bad_id() }
+        id = std.num.parse_i64(raw) ?? 0
+        if id <= 0 { return bad_id() }
+    }
+    if action == 2 {
+        let .Some(row) = find_roomupdates(id)? else { return missing() }
+        return http.Response.json(200, row)
+    }
+    if action == 4 {
+        if !delete_roomupdates(id)? { return missing() }
+        return http.Response.empty(204)
+    }
+    let input = std.json.decode_bytes<DraftRoomUpdate>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected room_id:Room, message_id:Message")
+    let errors = input.validate()
+    if !errors.errors.is_empty() { return errors.response() }
+    let key: Option<i64> = if action == 1 { .None } else { .Some(id) }
+    let .Some(saved) = save_roomupdates(key, input)? else { return missing() }
+    http.Response.json(if action == 1 { 201 } else { 200 }, saved)
+}
+
+test "RoomUpdate resource lifecycle" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        migrate()?
+        let router = http.Router.compile(endpoints().view_of())?
+        provide { RainApp } {
+            assert request(router, "POST", "/users", r#"{"name":"Rain"}"#).contains(" 201 ")
+            assert request(router, "POST", "/rooms", r#"{"name":"Rain","creator_id":1,"visibility":"Rain","label":"Rain"}"#).contains(" 201 ")
+            assert request(router, "POST", "/memberships", r#"{"room_id":1,"user_id":1}"#).contains(" 201 ")
+            assert request(router, "POST", "/messages", r#"{"room_id":1,"creator_id":1,"body":"Rain","sent_at":42}"#).contains(" 201 ")
+            assert request(router, "POST", "/directs", r#"{"room_id":1,"participant_key":"Rain"}"#).contains(" 201 ")
+            let body = r#"{"room_id":1,"message_id":1}"#
+            assert request(router, "POST", "/roomupdates", "{}").contains(" 400 ")
+            assert request(router, "POST", "/roomupdates", body).contains(" 201 ")
+            assert request(router, "GET", "/roomupdates", "").contains(r#""id":1"#)
+            assert request(router, "GET", "/roomupdates/1", "").contains(" 200 ")
+            assert request(router, "PUT", "/roomupdates/1", body).contains(" 200 ")
+            assert request(router, "DELETE", "/roomupdates/1", "").contains(" 204 ")
+            assert request(router, "GET", "/roomupdates/1", "").contains(" 404 ")
         }
     }
 }
@@ -645,6 +1525,56 @@ priv fn handle_directs_by_room_id(req: http.Request) -> http.Response needs { sq
     if id <= 0 { return bad_id() }
     if find_rooms(id)?.is_none() { return missing() }
     http.Response.json(200, directs_by_room_id(id)?)
+}
+
+pub fn parent_roomupdates_room_id(row: RoomUpdate) -> Option<Room> needs { sql.Db } fails { sql.Error } {
+    find_rooms(row.r#room_id)?
+}
+
+pub fn roomupdates_by_room_id(id: i64) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [roomupdates] WHERE [room_id] = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
+}
+
+priv fn handle_parent_roomupdates_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    let .Some(row) = find_roomupdates(id)? else { return missing() }
+    let .Some(parent) = parent_roomupdates_room_id(row)? else { return missing() }
+    http.Response.json(200, parent)
+}
+
+priv fn handle_roomupdates_by_room_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    if find_rooms(id)?.is_none() { return missing() }
+    http.Response.json(200, roomupdates_by_room_id(id)?)
+}
+
+pub fn parent_roomupdates_message_id(row: RoomUpdate) -> Option<Message> needs { sql.Db } fails { sql.Error } {
+    find_messages(row.r#message_id)?
+}
+
+pub fn roomupdates_by_message_id(id: i64) -> Vec<RoomUpdate> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM [roomupdates] WHERE [message_id] = $id ORDER BY id DESC LIMIT 100".query_as<RoomUpdate>()?
+}
+
+priv fn handle_parent_roomupdates_message_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    let .Some(row) = find_roomupdates(id)? else { return missing() }
+    let .Some(parent) = parent_roomupdates_message_id(row)? else { return missing() }
+    http.Response.json(200, parent)
+}
+
+priv fn handle_roomupdates_by_message_id(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = req.param(0) else { return bad_id() }
+    let id = std.num.parse_i64(raw) ?? 0
+    if id <= 0 { return bad_id() }
+    if find_messages(id)?.is_none() { return missing() }
+    http.Response.json(200, roomupdates_by_message_id(id)?)
 }
 
 priv fn bad_id() -> http.Response {

@@ -1,0 +1,12 @@
+namespace app
+
+priv fn validate_model(change: Change, mut errors: Validation) {
+    match change {
+        .ForMessage(draft) => errors.length("body",draft.body.trim(),1,16000),
+        .ForUser(draft) => errors.length("name",draft.name.trim(),1,48),
+        .ForRoom(draft) => {
+            errors.length("name",draft.name.trim(),1,96)
+        },
+        _ => (),
+    }
+}

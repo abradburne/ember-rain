@@ -1,0 +1,40 @@
+namespace app
+
+@derive(std.Json, Copy)
+priv struct Bump { message_id: i64 }
+
+priv fn schedules() -> Vec<Schedule> {
+    [Schedule { name:"housekeeping", interval:3600, spec:JobSpec {
+        worker:"housekeeping", queue:"maintenance", key:"hourly", priority:9,
+    } }]
+}
+
+// Enqueue only an internal identifier. Never copy the body or audience into a job.
+priv fn queue_message(post: Message) needs { sql.Db } fails { sql.Error } {
+    let args = std.json.encode(Bump { message_id:post.id })
+    let _ = enqueue(JobSpec { worker:"bump",queue:"chat",key:std.text.show(post.id),args },post.sent_at / 1000)?
+}
+
+priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
+    if job.worker == "bump" {
+        let arg = std.json.decode<Bump>(job.args) ?? fail sql.Error.Usage
+        let .Some(post) = find_messages(arg.message_id)? else { return }
+        let room = post.room_id
+        let message = post.id
+        let _ = sql"INSERT INTO roomupdates(room_id,message_id) VALUES($room,$message) ON CONFLICT(room_id) DO UPDATE SET message_id=excluded.message_id WHERE excluded.message_id>roomupdates.message_id".exec()?
+        return
+    }
+    if job.worker == "housekeeping" {
+        let cutoff = now - 604800
+        let _ = sql"DELETE FROM rain_jobs WHERE state IN ('completed','cancelled') AND updated_at<$cutoff".exec()?
+        let _ = sql"DELETE FROM rain_flash WHERE expires<=$now".exec()?
+        let _ = sql"DELETE FROM rain_sessions WHERE expires<=$now".exec()?
+        let _ = sql"DELETE FROM rain_revocations WHERE expires<=$now".exec()?
+        return
+    }
+    fail sql.Error.Usage
+}
+
+priv fn seed_updates() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("INSERT OR IGNORE INTO roomupdates(room_id,message_id) SELECT room_id,max(id) FROM messages GROUP BY room_id")?
+}

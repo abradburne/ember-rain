@@ -1,0 +1,118 @@
+namespace app
+
+test "typed queries bind values, order and paginate without changing count" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = save_users(.None,DraftUser { name:"Zed" })?
+        let _ = save_users(.None,DraftUser { name:"Ana" })?
+        let q = UserQuery {}
+        q.gt_id(0)
+        q.lt_id(3)
+        q.order_name()
+        q.page(1)?
+        assert q.count()? == 2
+        assert q.all()?[0].name == "Ana"
+        q.page(1,1)?
+        let .Some(row) = q.first()? else { fail sql.Error.Internal }
+        assert row.name == "Zed"
+        q.eq_name("Ana' OR 1=1 --")
+        assert q.all()?.is_empty()
+        assert (try q.page(0)).is_err()
+        assert (try save_users(.None,DraftUser { name:" " })).is_err()
+    }
+}
+
+test "eager loading maps parents and grouped children without widening the input" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let _ = save_users(.None,DraftUser { name:"Ana" })?
+        let _ = save_users(.None,DraftUser { name:"Bob" })?
+        let _ = save_rooms(.None,DraftRoom { name:"Room", label:"Room",visibility:"open",creator_id:1 })?
+        let members = roster(1)?
+        assert preload_memberships_user_id(members)?.len() == 0
+        let _ = save_memberships(.None,DraftMembership { room_id:1,user_id:1 })?
+        let users = preload_memberships_user_id(roster(1)?)?
+        assert users.len() == 1
+        let by_user = preload_memberships_by_user_id(list_users()?)?
+        assert (by_user.get_cloned(1) ?? []).len() == 1
+        assert (by_user.get_cloned(2) ?? []).is_empty()
+    }
+}
+
+priv fn rollback_write() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| {
+        provide { sql.InTx(tx.id()) } {
+            let _ = save_users(.None,DraftUser { name:"Undo" })?
+            fail sql.Error.Usage
+        }
+    })?
+}
+
+test "transaction rolls back generated saves" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        assert (try rollback_write()) is .Err(.Usage)
+        assert list_users()?.is_empty()
+    }
+}
+
+test "messages commit jobs with no chat body and older retries cannot reverse recency" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Ada")?
+        let _ = test_session("Max")?
+        assert as_user(cookie,.Post,"/directs",r#"{"user_ids":[2]}"#).status == 200
+        assert as_user(cookie,.Post,"/directs",r#"{"user_ids":[]}"#).status == 200
+        let body = r#"{"room_id":1,"body":"sensitive"}"#
+        assert as_user(cookie,.Post,"/messages",body).status == 201
+        assert as_user(cookie,.Post,"/messages",body).status == 201
+        assert sql"SELECT count(*) FROM rain_jobs WHERE args LIKE '%sensitive%'".scalar<i64>()? == 0
+        let now = job_clock()
+        let .Some(old) = claim_job("chat",now)? else { fail sql.Error.Internal }
+        assert run_one("chat",now)?.completed
+        assert execute_job(old,now)?
+        assert sql"SELECT message_id FROM roomupdates WHERE room_id=1".scalar<i64>()? == 2
+        let user = Principal { id:1,name:"Ada" }
+        assert directory(user)?[0].id == 1
+        assert run_one("chat",now)?.id == 0
+    }
+}
+
+test "enqueue failures roll back the comment and all unread state" {
+    provide { WebTests } {
+        migrate()?
+        web_schema()?
+        let cookie = test_session("Ada")?
+        let _ = test_session("Max")?
+        assert as_user(cookie,.Post,"/directs",r#"{"user_ids":[2]}"#).status == 200
+        sql.exec_script("CREATE TRIGGER block_jobs BEFORE INSERT ON rain_jobs BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+        assert as_user(cookie,.Post,"/messages",r#"{"room_id":1,"body":"undo"}"#).status >= 400
+        assert list_messages()?.is_empty()
+        assert activity(2,1,"everything")?.unread == 0
+    }
+}
+
+test "failed jobs retry then discard without blocking another queue" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        web_schema()?
+        let id = enqueue(JobSpec { worker:"bad",max_attempts:2 },100)?
+        assert !run_one("",100)?.completed
+        assert run_one("",101)?.id == 0
+        assert run_one("",120)?.id == id
+        assert sql"SELECT state FROM rain_jobs WHERE id=$id".scalar<str>()? == "discarded"
+        assert schedule_tick(schedules()[0],7200)?
+        assert run_one("maintenance",7200)?.completed
+    }
+}
+
+test "bulk insertion validates every draft and rolls back earlier inserts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let rejected = try insert_all_users([DraftUser { name:"One" },DraftUser { name:" " }])
+        assert rejected is .Err(.Constraint)
+        assert list_users()?.is_empty()
+        assert insert_all_users([DraftUser { name:"One" },DraftUser { name:"Two" }])?.len() == 2
+    }
+}

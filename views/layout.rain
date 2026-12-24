@@ -28,7 +28,7 @@ async function api(path,data,method='POST'){
 }
 function watch(topic){
   if(sockets.has(topic)||stopped)return
-  const ws=new WebSocket('ws://'+location.host+'/live/'+topic)
+  const ws=new WebSocket('/live/'+topic)
   sockets.set(topic,ws)
   ws.onmessage=()=>refresh().catch(warn)
   ws.onclose=()=>{
