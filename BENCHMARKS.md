@@ -1,5 +1,7 @@
 # Dynamic HTTP benchmarks
 
+[Background SQLite backfill](bench/BACKFILL.md) covers sustained writes, synchronization, process recovery and the experimental worker build.
+
 [SQLite engine and latest-room benchmarks](bench/SQLITE.md) compare the updated query and local Blood patch with the pinned baseline.
 
 [Message retries under contention](bench/WRITE_MEASUREMENTS.md) covers the 128-client races, worker latency and the allocation cost of ordinary writes.

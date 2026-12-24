@@ -1,6 +1,6 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { statSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { Agent, request } from 'node:http'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
@@ -19,6 +19,9 @@ const postgres = process.argv.includes('--postgres')
 assert(Number.isInteger(clients) && clients >= 1 && clients <= 128)
 assert(Number.isInteger(seconds) && seconds >= 1 && seconds <= 180)
 const only = process.env.BENCH_ROUTE
+const recover = process.argv.includes('--recover')
+if (recover) assert(!postgres && only === 'POST /messages' && !process.env.BENCH_LOCK_MS)
+let confirmed = 0
 const pages = process.env.BENCH_CHECKPOINT_PAGES
 const history = process.env.BENCH_HISTORY
 const lock = process.env.BENCH_LOCK_MS
@@ -170,6 +173,7 @@ async function measure(route, send, check) {
     rps: Math.round(times.length * 1000 / elapsed), p50_ms: pct(.50), p95_ms: pct(.95),
     p99_ms: pct(.99), max_ms: pct(1), first_over_10ms: clients === 1 ? stalls : undefined, mean_bytes: Math.round(bytes / times.length) }))
   if (firstError) throw firstError
+  if (recover) confirmed = times.length + 12 + 101 // timed writes, warmup, initial messages including the file
 }
 
 try {
@@ -242,8 +246,17 @@ try {
   agent.destroy()
   if (server?.pid && server.exitCode === null && server.signalCode === null) {
     const done = once(server, 'exit')
-    server.kill()
+    server.kill(recover ? 'SIGKILL' : 'SIGTERM')
     await done
+  }
+  if (recover && confirmed) {
+    const wal_bytes = statSync(env.RAIN_DB + '-wal').size
+    const report = execFileSync('sqlite3', ['-batch','-bail',env.RAIN_DB,
+      'PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT count(*) FROM messages;'],
+      {env, encoding:'utf8'}).trim().split('\n')
+    assert.deepEqual(report, ['ok', String(confirmed)])
+    assert(run('status').runtime.ready)
+    console.log(JSON.stringify({ recovered:confirmed, integrity:'ok', wal_bytes }))
   }
   if (created) execFileSync('dropdb', ['-h',loopback,'-p',pg.PGPORT,'-U',pg.PGUSER,db], { env: pg })
   rmSync(scratch, { recursive: true, force: true })

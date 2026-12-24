@@ -1,0 +1,36 @@
+{"database":"sqlite","clients":1,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":43714,"errors":0,"rps":1457,"p50_ms":0.27,"p95_ms":0.58,"p99_ms":10.97,"max_ms":164.24,"first_over_10ms":[2,3,61,62,120,121,179,180,238,297,355,411,466,521,577,632],"mean_bytes":90}
+{"recovered":43827,"integrity":"ok","wal_bytes":523272}
+{"database":"sqlite","clients":1,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":48383,"errors":0,"rps":1613,"p50_ms":0.27,"p95_ms":0.59,"p99_ms":13.68,"max_ms":36.54,"first_over_10ms":[119,352,573,793,1013,1233,1452,1453,1563,1619,1673,1674,1728,1783,1839,1893],"mean_bytes":90}
+{"recovered":48496,"integrity":"ok","wal_bytes":8301832}
+{"database":"sqlite","clients":1,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":62191,"errors":0,"rps":2073,"p50_ms":0.25,"p95_ms":0.49,"p99_ms":9.15,"max_ms":34.72,"first_over_10ms":[2,61,118,119,177,236,352,572,573,738,792,793,847,902,957,1013],"mean_bytes":90}
+{"recovered":62304,"integrity":"ok","wal_bytes":8281232}
+{"database":"sqlite","clients":1,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":44094,"errors":0,"rps":1470,"p50_ms":0.26,"p95_ms":0.52,"p99_ms":11.11,"max_ms":23.27,"first_over_10ms":[2,3,61,62,120,121,179,180,238,239,297,355,356,411,412,466],"mean_bytes":90}
+{"recovered":44207,"integrity":"ok","wal_bytes":74192}
+{"database":"sqlite","clients":32,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":42581,"errors":0,"rps":1418,"p50_ms":26.31,"p95_ms":43.19,"p99_ms":54.15,"max_ms":101.37,"mean_bytes":90}
+{"recovered":42694,"integrity":"ok","wal_bytes":2352552}
+{"database":"sqlite","clients":32,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":73285,"errors":0,"rps":2441,"p50_ms":11.73,"p95_ms":28.38,"p99_ms":39.63,"max_ms":69.46,"mean_bytes":90}
+{"recovered":73398,"integrity":"ok","wal_bytes":10658472}
+{"database":"sqlite","clients":32,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":70272,"errors":0,"rps":2342,"p50_ms":11.36,"p95_ms":35.08,"p99_ms":42.03,"max_ms":89.12,"mean_bytes":90}
+{"recovered":70385,"integrity":"ok","wal_bytes":14807312}
+{"database":"sqlite","clients":32,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":46110,"errors":0,"rps":1536,"p50_ms":25.98,"p95_ms":40.19,"p99_ms":51.36,"max_ms":108.45,"mean_bytes":90}
+{"recovered":46223,"integrity":"ok","wal_bytes":2348432}
+{"database":"sqlite","clients":128,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":48080,"errors":0,"rps":1598,"p50_ms":76.01,"p95_ms":121.08,"p99_ms":126.09,"max_ms":130.93,"mean_bytes":90}
+{"recovered":48193,"integrity":"ok","wal_bytes":1281352}
+{"database":"sqlite","clients":128,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":80178,"errors":0,"rps":2668,"p50_ms":49.25,"p95_ms":60.95,"p99_ms":84.96,"max_ms":114.95,"mean_bytes":90}
+{"recovered":80291,"integrity":"ok","wal_bytes":1347272}
+{"database":"sqlite","clients":128,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"f6a9b0fbef4396069438149c62405979eaaf51aef0d88026dbe076d48eb81e16"}
+{"route":"POST /messages","completed":72887,"errors":0,"rps":2425,"p50_ms":51.03,"p95_ms":83.98,"p99_ms":92.18,"max_ms":117.86,"mean_bytes":90}
+{"recovered":73000,"integrity":"ok","wal_bytes":13731992}
+{"database":"sqlite","clients":128,"seconds":30,"tracing":false,"cpu":"Apple M4 Max","node":"v24.20.0","sha256":"cf9973471c2c791eb9af14185737d600c34d5e7d7ea9252be1cdac0306f4a76e"}
+{"route":"POST /messages","completed":45874,"errors":0,"rps":1525,"p50_ms":84.82,"p95_ms":120.47,"p99_ms":128.53,"max_ms":175.48,"mean_bytes":90}
+{"recovered":45987,"integrity":"ok","wal_bytes":1198952}

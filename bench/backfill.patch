@@ -1,0 +1,458 @@
+diff --git a/pkg/bsqlite/database.blood b/pkg/bsqlite/database.blood
+index ffd382c..94127d5 100644
+--- a/pkg/bsqlite/database.blood
++++ b/pkg/bsqlite/database.blood
+@@ -217,6 +217,35 @@ pub fn Database.last_insert_rowid(db: Database) -> i64 { db.session.pager.sql.la
+ @inline
+ pub fn Database.is_in_transaction(db: Database) -> bool { in_transaction(db.session.pager) }
+
++/// Let a single-writer pool transfer durable NORMAL backfills to a worker.
++/// Call finish_backfill after checkout ends whenever backfill_pending is true.
++pub fn Database.defer_backfill(mut db: Database, pages: u64) {
++    db.session.pager.backfill_pages = std.num.min(pages, 65536u64)
++}
++
++pub fn Database.backfill_pending(db: Database) -> bool {
++    db.session.pager.backfill_pending
++}
++
++/// Only backfill the exact publication this connection synced. If another
++/// process owns WRITE or has advanced the log, leave its snapshot alone.
++pub fn Database.finish_backfill(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
++    if !db.session.pager.backfill_pending { return false }
++    if db.is_in_transaction() || session_has_active(db.session) { fail Error.Transaction }
++    finish_pool_backfill(mut db.session.pager)?
++}
++
++priv fn finish_pool_backfill(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
++    if p.phase is .Poisoned || p.tx_write_lock { fail Error.Transaction }
++    p.backfill_pending = false
++    if !try_wal_write_lock(mut p)? { return false }
++    defer release_wal_write_lock(mut p)
++    let .Some(token) = p.wal_token else { return false }
++    if sample_published(mut p)? != .Some(token) { return false }
++    let result = checkpoint_until(mut p, .Passive, guard_deadline(p), .Some(.Restart))?
++    result.log == result.installed
++}
++
+ /// Whether the pager is poisoned after an unrecoverable fault (close-only; do not reuse).
+ @inline
+ pub fn Database.is_poisoned(db: Database) -> bool { db.session.pager.phase is .Poisoned }
+diff --git a/pkg/bsqlite/storage/pager.blood b/pkg/bsqlite/storage/pager.blood
+index f7c3419..fa9b9d8 100644
+--- a/pkg/bsqlite/storage/pager.blood
++++ b/pkg/bsqlite/storage/pager.blood
+@@ -297,6 +297,8 @@ pub struct Pager {
+     priv idle_append: Option<IdleAppend> = .None,
+     /// Whether this connection holds GUARD_WAL_WRITE_LOCK for its transaction.
+     pub tx_write_lock: bool = false,
++    priv backfill_pages: u64 = 0,
++    priv backfill_pending: bool = false,
+     /// Whether this connection holds its read-mark slot lock (WAL) or shared main lock (rollback).
+     pub read_lock_held: bool = false,
+     /// Advisory main-file lock currently held in rollback mode.
+diff --git a/pkg/bsqlite/storage/wal_write/checkpoint.blood b/pkg/bsqlite/storage/wal_write/checkpoint.blood
+index 0e1a991..9d86ad0 100644
+--- a/pkg/bsqlite/storage/wal_write/checkpoint.blood
++++ b/pkg/bsqlite/storage/wal_write/checkpoint.blood
+@@ -522,6 +522,20 @@ priv fn wal_close_inner(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+ /// busy_timeout). A successful reset publishes an empty logical log.
+ priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { Error } {
+     if !(p.snap.base is .Wal) || cfg.threshold == 0 || wal_pages(p) < cfg.threshold { return }
++    // The threshold commit still waits for stable WAL bytes. Only the
++    // subsequent copy to main and reset can cross the pool handoff.
++    if p.backfill_pages != 0 && cfg.sync is .Normal && p.lease.access is .SharedWriter && p.tx_write_lock {
++        let log = ww_log(p)?
++        let .Some(gen) = log.generation else { fail Error.Corrupt }
++        let frames = log.committed.frames.to_u64()
++        if frames < p.backfill_pages && log.stable is .Through(id, n) &&
++            id == gen.id && n.to_u64() <= frames && frames - n.to_u64() < cfg.threshold { return }
++        ww_stable_wal(p)?
++        log.stable = .Through(gen.id, log.committed.frames)
++        p.snap.base = .Wal(log)
++        p.backfill_pending = frames >= p.backfill_pages
++        return
++    }
+     // An exclusive WAL owner has no reader to wait for: truncate outright.
+     let mode: Checkpoint = if p.lease.access is .Exclusive { .Truncate } else { .Passive }
+     // Shared NORMAL writers can leave the drained generation on disk.
+diff --git a/pkg/bsqlite/storage/wal_write.blood b/pkg/bsqlite/storage/wal_write.blood
+index ac101f8..b5fd5b5 100644
+--- a/pkg/bsqlite/storage/wal_write.blood
++++ b/pkg/bsqlite/storage/wal_write.blood
+@@ -699,7 +699,12 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
+     next.shared = .None
+     next.handoff = .Adopted
+     next.restart = .Continuing
+-    next.stable = if drained { .Through(gen.id, committed.frames) } else { .Unknown }
++    // Preserve the known synced prefix when appending to this generation.
++    // Never carry a durability claim across a restart or a change of owner.
++    next.stable = if drained { .Through(gen.id, committed.frames) }
++        else if !cold && shared && p.backfill_pages != 0 && log.stable is .Through(id, n) &&
++            id == gen.id && n.to_u64() <= start { log.stable }
++        else { .Unknown }
+     if shared {
+         let prev_hint: Option<Published> = if cold { .None } else { prev_pub }
+         let mapped = publish_index_frames_after(mut p, start.to_u32(), gen, committed, frame_pages.view_of(), prev_hint)?
+diff --git a/pkg/bsqlite/wal_restart_tests.blood b/pkg/bsqlite/wal_restart_tests.blood
+index 22a6930..d0f98b5 100644
+--- a/pkg/bsqlite/wal_restart_tests.blood
++++ b/pkg/bsqlite/wal_restart_tests.blood
+@@ -499,3 +499,88 @@ test "shared NORMAL autocheckpoint restarts after draining main and rotates on t
+         assert wc_read("/db-wal")?.len() == 0
+     }
+ }
++
++test "deferred backfill keeps the stable frame interval and survives power loss before and after handoff" {
++    if !shared_wal_supported() { return }
++    for stage in 0..3 {
++        provide { std.sim.SimDisk, std.sys.SimFs } {
++            wc_seed("/db", "/")?
++            {
++                let db = Database.open_writer("/db", "/")?
++                defer close_database_with(move db, .Keep)
++                let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1")?
++                db.defer_backfill(65536)
++                let update = "UPDATE t SET v=v+1 WHERE k=1"
++                let _ = db.exec(update)?
++                let first = wal_pages(db.session.pager)
++                assert first > 0 && !db.backfill_pending()
++                let .Some(gen) = ww_log(db.session.pager)?.generation else { fail Error.Corrupt }
++                assert ww_log(db.session.pager)?.stable == .Through(gen.id, first.to_u32())
++                db.session.settings.threshold = first * 2
++                let _ = db.exec(update)?
++                assert wal_pages(db.session.pager) == first * 2
++                assert ww_log(db.session.pager)?.stable == .Through(gen.id, first.to_u32())
++                db.defer_backfill(first * 4)
++                let _ = db.exec(update)?
++                assert !db.backfill_pending()
++                assert ww_log(db.session.pager)?.stable == .Through(gen.id, (first * 3).to_u32())
++                if stage > 0 {
++                    let _ = db.exec(update)?
++                    assert db.backfill_pending()
++                    assert ww_log(db.session.pager)?.stable == .Through(gen.id, (first * 4).to_u32())
++                    if stage == 2 {
++                        assert db.finish_backfill()?
++                        assert wal_pages(db.session.pager) == 0 && !db.backfill_pending()
++                    }
++                }
++            }
++            dr_crash_drop_all()
++            let reopened = Database.open("/db")?
++            defer Database.close(move reopened)
++            assert wc_int(mut reopened, "SELECT sum(v) FROM t")? == (if stage == 0 { 3 } else { 4 })
++            assert wc_integrity_ok(mut reopened)?
++        }
++    }
++}
++
++test "deferred backfill skips a newer publication and never changes FULL policy" {
++    if !shared_wal_supported() { return }
++    provide { std.sys.MemFs } {
++        wc_seed("/db", "/")?
++        let db = Database.open_writer("/db", "/")?
++        defer Database.close(move db)
++        let other = Database.open_writer("/db", "/")?
++        defer Database.close(move other)
++        db.defer_backfill(1)
++        let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1; UPDATE t SET v=3 WHERE k=1")?
++        assert db.backfill_pending()
++        let _ = other.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=4 WHERE k=2")?
++        assert !db.finish_backfill()?
++        assert wc_int(mut db, "SELECT sum(v) FROM t")? == 7
++        let _ = db.exec("PRAGMA synchronous=FULL; UPDATE t SET v=9 WHERE k=1")?
++        assert !db.backfill_pending()
++        assert wc_int(mut other, "SELECT sum(v) FROM t")? == 13
++    }
++}
++
++test "deferred backfill respects pinned reads and catches up after release" {
++    if !shared_wal_supported() { return }
++    provide { std.sys.MemFs } {
++        wc_seed("/db", "/")?
++        let db = Database.open_writer("/db", "/")?
++        defer Database.close(move db)
++        let reader = Database.open_writer("/db", "/")?
++        defer Database.close(move reader)
++        let _ = reader.exec("BEGIN")?
++        assert wc_int(mut reader, "SELECT sum(v) FROM t")? == 0
++        db.defer_backfill(1)
++        let _ = db.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1; UPDATE t SET v=1")?
++        assert !db.finish_backfill()?
++        assert wc_int(mut reader, "SELECT sum(v) FROM t")? == 0
++        let _ = reader.exec("ROLLBACK")?
++        let _ = db.exec("UPDATE t SET v=2")?
++        assert db.finish_backfill()?
++        assert wal_pages(db.session.pager) == 0
++        assert wc_int(mut reader, "SELECT sum(v) FROM t")? == 4
++    }
++}
+diff --git a/pkg/sql/sqlite/README.md b/pkg/sql/sqlite/README.md
+index 94261b1..cc5781c 100644
+--- a/pkg/sql/sqlite/README.md
++++ b/pkg/sql/sqlite/README.md
+@@ -53,3 +53,28 @@ provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+ - Passing more than `32_766` bound parameters (matching `sql.Dialect.Sqlite.caps().max_bind_params`) fails with `sql.Error.Usage` in both uncached and cached statement execution.
+ - `Db.dialect()` returns `sql.Dialect.Sqlite`.
+ - **Clock:** `Open`, `Memory`, and `MemoryWith` require `std.sys.Clock` (auto-wired to `std.sys.Clock.Live` in eligible `main` entry points; provide `std.sys.Clock` explicitly in `test` blocks and non-`main` code, or declare `needs { std.sys.Clock }`) and stamp each connection's UTC wall clock from `std.sys.Clock.wall()` before each `run` statement, each operation in `run_batch`, `exec_script` (once on entry), `commit`, and writer pragma query. Provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test` in tests for deterministic timestamps. `'localtime'` and `'utc'` modifiers remain at UTC offset 0 (matching `bsqlite`'s real-clock mode).
++
++## Scoped WAL backfill worker
++
++With a file-backed `Open` pool on a multithreaded runtime, start one scoped
++task running `Sqlite.run_backfills(4000)`. Stop it with `Sqlite.stop_backfills()`
++and join it before leaving the layer, including on error. Start the task only
++when a second execution lane is available. The return value counts writer
++handoffs, including attempts skipped for contention. A second start, a memory
++database or an invalid target outside 1–65536 returns zero. Stop is terminal
++for that pool. Without an active worker the original inline policy applies.
++
++In shared NORMAL mode the automatic checkpoint threshold remains the stable
++WAL sync interval. The worker target allows multiple synced intervals to share
++one backfill. With a 1,000-frame interval and 4,000-frame target the WAL can
++occupy about 16 MiB at a 4 KiB page size. Transactions can cross the target
++and pinned readers or competing writers can delay reuse. Neither value caps
++disk usage. Avoid disabling automatic checkpoints. NORMAL can lose recent
++unsynced writes on power loss. FULL and explicit checkpoints keep their
++original behavior.
++
++The writer connection itself moves through a one-slot queue. The worker tries
++WRITE without waiting and validates the publication before attempting PASSIVE.
++A later writer may wait for the token. Fatal checkpoint errors poison the
++pool so subsequent requests fail closed. Replace the pool after addressing
++the storage error.
+diff --git a/pkg/sql/sqlite/layer.blood b/pkg/sql/sqlite/layer.blood
+index cf43ede..e69d22e 100644
+--- a/pkg/sql/sqlite/layer.blood
++++ b/pkg/sql/sqlite/layer.blood
+@@ -108,6 +108,9 @@ pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.
+     let pool: Pool = pool_open_options(path, options)?
+     defer pool_close(move pool)
+
++    fn run_backfills(pages: u64) -> u64 { run_backfills(pool, pages) }
++    fn stop_backfills() { stop_backfills(pool) }
++
+     fn dialect() -> sql.Dialect { .Sqlite }
+     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
+diff --git a/pkg/sql/sqlite/open_busy_tests.blood b/pkg/sql/sqlite/open_busy_tests.blood
+index aaac812..751de1a 100644
+--- a/pkg/sql/sqlite/open_busy_tests.blood
++++ b/pkg/sql/sqlite/open_busy_tests.blood
+@@ -667,9 +667,11 @@ test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies
+             }
+
+             // Poisoned writer replacement retries under a fresh busy_ms budget.
++            // Closing the discarded WAL writer can also try a checkpoint
++            // lock. Inject only after opening the replacement database.
+             for (busy_ms, fault, want_poisoned, want_hits) in [
+-                (5_000u64, ProbeFault.LockBusy { from_db_open: 0, count: 2 }, false, 2u32),
+-                (0u64, ProbeFault.LockBusy { from_db_open: 0, count: std.u32.MAX }, true, 1u32),
++                (5_000u64, ProbeFault.LockBusy { from_db_open: 2, count: 2 }, false, 2u32),
++                (0u64, ProbeFault.LockBusy { from_db_open: 2, count: std.u32.MAX }, true, 1u32),
+             ] {
+                 provide { OpenProbe.Memory(.None, 0) } {
+                     provide { Fs.Probe } {
+@@ -679,6 +681,7 @@ test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies
+                         let _ = pool_run(fp, .In(tid), .Exec, "INSERT INTO t VALUES (99)", [], 0)?
+                         let ActiveTx { id, conn, .. } = lock_matching_tx(fp, tid)?
+                         latch_poisoned_tx(fp, id, move conn)
++                        assert OpenProbe.snap().db_opens == 1
+                         OpenProbe.set_fault(fault)
+                         pool_rollback(fp, tid)?
+                         assert is_poisoned(fp) == want_poisoned
+diff --git a/pkg/sql/sqlite/pool.blood b/pkg/sql/sqlite/pool.blood
+index 6906fba..2c1cb6d 100644
+--- a/pkg/sql/sqlite/pool.blood
++++ b/pkg/sql/sqlite/pool.blood
+@@ -25,6 +25,9 @@ priv struct Pool {
+     priv busy_ns: u64,
+     priv stmt_cache_cap: u64,
+     priv writer: std.sync.Channel<Conn>,
++    priv backfills: std.sync.Channel<Conn>,
++    // Zero before startup, page target while active, MAX after shutdown.
++    priv backfill_target: std.sync.Atomic<u64>,
+     priv readers: std.sync.Channel<Conn>,
+     priv live_readers: std.sync.Atomic<u64>,
+     priv poisoned: std.sync.Atomic<u8>,
+@@ -324,6 +327,8 @@ priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u
+         busy_ns: ms_to_ns_sat(busy_ms),
+         stmt_cache_cap: cache_cap,
+         writer: move writer,
++        backfills: std.sync.Channel.new<Conn>(1u64),
++        backfill_target: std.sync.Atomic.new<u64>(0u64),
+         readers: move reader_ch,
+         live_readers: std.sync.Atomic.new<u64>(reader_count),
+         poisoned: std.sync.Atomic.new<u8>(0u8),
+@@ -357,6 +362,8 @@ priv fn pool_open_memory_with_cache(busy_ms: u64, cache_cap: u64) -> Pool needs
+         busy_ns: ms_to_ns_sat(busy_ms),
+         stmt_cache_cap: cache_cap,
+         writer: move writer,
++        backfills: std.sync.Channel.new<Conn>(1u64),
++        backfill_target: std.sync.Atomic.new<u64>(0u64),
+         readers: std.sync.Channel.new<Conn>(1u64),
+         live_readers: std.sync.Atomic.new<u64>(0u64),
+         poisoned: std.sync.Atomic.new<u8>(0u8),
+@@ -372,7 +379,8 @@ priv fn pool_open_memory(busy_ms: u64) -> Pool needs { std.sys.Fs } fails { sql.
+
+ priv fn pool_close(move p: Pool) needs { std.sys.Fs } {
+     std.sync.Atomic.store(p.active_owner, 0u64, std.sync.Ordering.Release)
+-    let Pool { writer, readers, active, .. } = move p
++    let Pool { writer, readers, active, backfills, .. } = move p
++    close_all(move backfills)
+     let slots = std.sync.Channel.into_vec<Option<ActiveTx>>(move active)
+     for opt in move slots {
+         close_opt_tx(move opt)
+@@ -400,7 +408,10 @@ priv fn recv_pool_channel<T: ?Discard>(pool: Pool, ch: std.sync.Channel<T>) -> T
+
+ priv fn acquire_writer(pool: Pool) -> Conn fails { sql.Error } {
+     if is_poisoned(pool) { fail sql.Error.Transaction }
+-    recv_pool_channel<Conn>(pool, pool.writer)?
++    let conn = recv_pool_channel<Conn>(pool, pool.writer)?
++    let pages = pool.backfill_target.load(.Acquire)
++    conn.db.defer_backfill(if pages == std.u64.MAX { 0u64 } else { pages })
++    move conn
+ }
+
+ priv fn replace_or_poison_writer(pool: Pool) needs { std.sys.Fs } {
+@@ -434,9 +445,49 @@ priv fn release_writer(pool: Pool, move conn: Conn, poison: bool) needs { std.sy
+         replace_or_poison_writer(pool)
+         return
+     }
++    if conn.db.backfill_pending() {
++        match move pool.backfills.try_send(move conn) {
++            .Ok(_) => return,
++            .Err(error) => match move error {
++                .Full(item) => finish_backfill(pool, move item),
++                .Closed(item) => finish_backfill(pool, move item),
++            }
++        }
++        return
++    }
++    return_or_close(pool.writer, move conn)
++}
++
++// A queued connection is the writer token itself, so outstanding maintenance
++// is bounded at one and no other borrower can race its descriptor or cache.
++priv fn finish_backfill(pool: Pool, move conn: Conn) needs { std.sys.Fs } {
++    let result = try conn.db.finish_backfill()
++    if conn.db.is_poisoned() || (result is .Err(e) && !(e is .Busy)) {
++        conn_close(move conn)
++        mark_poisoned(pool)
++        return
++    }
+     return_or_close(pool.writer, move conn)
+ }
+
++priv fn run_backfills(pool: Pool, pages: u64) -> u64 needs { std.sys.Fs } {
++    if pages == 0 || pages > 65536 { return 0 }
++    let (_, won) = pool.backfill_target.compare_exchange(0u64, pages, .AcqRel, .Acquire)
++    if !won { return 0 }
++    let count = 0u64
++    loop {
++        let conn = pool.backfills.recv() ?? break
++        finish_backfill(pool, move conn)
++        count += 1
++    }
++    count
++}
++
++priv fn stop_backfills(pool: Pool) {
++    pool.backfill_target.store(std.u64.MAX, .Release)
++    pool.backfills.close()
++}
++
+ priv fn drop_reader_slot(pool: Pool) {
+     let prev = std.sync.Atomic.fetch_sub(pool.live_readers, 1u64, std.sync.Ordering.AcqRel)
+     if prev <= 1u64 {
+diff --git a/pkg/sql/sqlite/sql_sqlite_tests.blood b/pkg/sql/sqlite/sql_sqlite_tests.blood
+index d28dec0..c250101 100644
+--- a/pkg/sql/sqlite/sql_sqlite_tests.blood
++++ b/pkg/sql/sqlite/sql_sqlite_tests.blood
+@@ -2908,3 +2908,39 @@ test "sql.migrate executes SQLite CREATE TRIGGER blocks end-to-end including nes
+         }
+     }
+ }
++
++test "checkpoint worker drains handoffs, releases the writer and leaves the configured sync policy intact" {
++    if !supports_wal_readers() { return }
++    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
++        if std.tasks.Tasks.width() < 2 { return }
++        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-checkpoints")?
++        defer std.r#test.TempDir.close_quiet(move dir)
++        let path = std.path.join(std.r#test.TempDir.path(dir), "job.db")
++        let pool = pool_open(path, 0, DEFAULT_BUSY_TIMEOUT_MS)?
++        defer pool_close(move pool)
++        pool_pragma_exec(pool, "wal_autocheckpoint=1")?
++        let count = 0u64
++        scope {
++            let task = fork { run_backfills(pool, 1) }
++            let nap = std.sync.WaitFlag.new()
++            for _ in 0..2000 {
++                if pool.backfill_target.load(.Acquire) == 1u64 { break }
++                let _ = nap.wait_timeout(1_000_000u64)
++            }
++            std.sync.WaitFlag.close(move nap)
++            let ran = try {
++                pool_exec_script(pool, "CREATE TABLE test(n INTEGER)")?
++                pool_exec_script(pool, "INSERT INTO test VALUES(1)")?
++            }
++            stop_backfills(pool)
++            count = std.tasks.Task.join_ok(move task)
++            ran?
++        }
++        assert count == 2
++        assert pool_pragma_i64(pool, "synchronous")? == 1
++        assert pool_pragma_i64(pool, "wal_autocheckpoint")? == 1
++        pool_exec_script(pool, "INSERT INTO test VALUES(2)")?
++        let rows = pool_writer_query(pool, "SELECT sum(n) FROM test")?
++        assert rows.items[0].vals[0] is .Int(n) && n == 3
++    }
++}
+diff --git a/pkg/sql/sqlite/sqlite.blood b/pkg/sql/sqlite/sqlite.blood
+index a7e0318..d179d1a 100644
+--- a/pkg/sql/sqlite/sqlite.blood
++++ b/pkg/sql/sqlite/sqlite.blood
+@@ -30,6 +30,12 @@ pub struct CheckpointStatus {
+ /// `pragma_*` and `wal_checkpoint*` acquire the sole writer connection (respecting `busy_ms`), so
+ /// call them outside an open `sql.tx` or `Db.begin` transaction to avoid `sql.Error.Busy`.
+ pub service Sqlite {
++    /// Run on a scoped task. Blocks until stop_backfills and drains queued work.
++    /// Returns the number of writer handoffs. Memory layers have no WAL.
++    /// Target pages control recycling only. WAL syncs retain the original interval.
++    fn run_backfills(pages: u64) -> u64 { 0u64 }
++    fn stop_backfills() {}
++
+     /// Read a single-row, single-integer `PRAGMA <name>` on the writer connection.
+     /// `name` is validated via `sql.validate_ident` (fails `sql.Error.Usage` if invalid or
+     /// unsupported, `sql.Error.NotFound` on 0 rows, `sql.Error.Decode` on non-integer or !=1 cell).
+diff --git a/Ember/main.blood b/Ember/main.blood
+index b4008bd..4bb36e6 100644
+--- a/Ember/main.blood
++++ b/Ember/main.blood
+@@ -149,7 +149,25 @@ pub fn main() -> u8 {
+                         sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint=$pages")?
+                         if sql.sqlite.Sqlite.pragma_i64("wal_autocheckpoint")? != pages.to_i64() { fail sql.Error.Usage }
+                     }
+-                    storage_app(args,dev,production)?
++                    if args.len() == 1 && args[0] == "serve" {
++                        let code = 1u8
++                        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
++                            if std.tasks.Tasks.width() < 2 {
++                                code = storage_app(args,dev,production)?
++                            } else {
++                                let target = if pages == 0 { 4000u64 } else { pages }
++                                scope {
++                                    let task = fork { sql.sqlite.Sqlite.run_backfills(target) }
++                                    let result = try storage_app(args,dev,production)
++                                    sql.sqlite.Sqlite.stop_backfills()
++                                    let count = std.tasks.Task.join_ok(move task)
++                                    std.sys.Stdio.eprintln("{\"event\":\"sqlite.backfills.stopped\",\"handoffs\":$count}")
++                                    code = result?
++                                }
++                            }
++                        }
++                        code
++                    } else { storage_app(args,dev,production)? }
+                 }
+             }
+         } catch {
